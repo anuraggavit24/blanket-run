@@ -1,0 +1,178 @@
+"""What each role can see. Anything not returned here never leaves the server."""
+import allocator
+import people
+import store
+from allocator import ITEMS, open_need, people_in
+from store import get, must, now, scan
+
+
+def is_stale(d):
+    return d["last_checked"] < now() - store.RECHECK_HOURS[d["type"]] * 3600
+
+
+def stock_of(h, short=None):
+    """What a hub holds. No people, no places: hubs see each other's stock too."""
+    return {"hub_id": h["hub_id"], "name": h["name"], "lat": h["lat"], "lng": h["lng"],
+            "items": {i: {"ready": h["stock"].get(i, 0), "wash": h["wash"].get(i, 0), "space": h["space"][i],
+                          **({"short": short[i]} if short else {})} for i in ITEMS}}
+
+
+def shortages(hubs, unmet, drops):
+    out = {h["hub_id"]: dict.fromkeys(ITEMS, 0) for h in hubs}
+    for d in drops:
+        for i, q in unmet[d["drop_id"]].items():
+            out[d["hub_id"]][i] += q
+    return out
+
+
+def all_hubs():
+    hubs, drops = sorted(scan("HUBS"), key=lambda h: h["name"]), scan("DROPS")
+    _, _, unmet = allocator.build_plan(hubs, drops)
+    short = shortages(hubs, unmet, drops)
+    return hubs, drops, [stock_of(h, short[h["hub_id"]]) for h in hubs]
+
+
+def admin_view():
+    for _ in range(3):                                 # hubs and ledger must be from the same moment
+        before, ledger = scan("HUBS"), scan("LEDGER")
+        hubs, drops, stock = all_hubs()
+        if {h["hub_id"]: h["version"] for h in before} == {h["hub_id"]: h["version"] for h in hubs}:
+            break
+    rows = scan("RUNS")
+    runs = [r for r in rows if r["kind"] == "run"]
+    checks, moves = scan("CHECKS"), scan("MOVES")
+    ledger.sort(key=lambda e: e["entry_id"], reverse=True)
+    for s in stock:
+        mine = [d for d in drops if d["hub_id"] == s["hub_id"]]
+        s.update(people=sum(map(people_in, mine)), uncovered=sum(d["need"].get("blanket", 0) for d in mine),
+                 coming=sum(d["incoming"].get("blanket", 0) for d in mine), places=len(mine))
+    said_no = {}
+    for d in drops:
+        for k, q in d.get("said_no", {}).items():
+            store.add(said_no, k, q)
+    shelters = [d for d in drops if d["type"] == "shelter"]
+    return {"now": now(), "hubs": stock,
+            "suggestions": allocator.suggest(hubs, drops, store.on_the_road(rows)),
+            "transfers": [t for t in store.transfers(rows) if t["status"] == "MOVING"],
+            "flags": store.find_flags(hubs, drops, rows, ledger),
+            "runs": sorted((r for r in runs if r["status"] in ("CLAIMED", "PICKED_UP", "DELIVERED")), key=lambda r: -r["claimed_at"]),
+            "ledger": ledger[:30], "said_no": said_no,
+            "beds": {"free": sum(map(people.beds_left, shelters)), "unsure": sum(map(people.beds_stale, shelters)), "shelters": len(shelters),
+                     "moving": sum(m["status"] in ("REQUESTED", "ACCEPTED") for m in moves),
+                     "arrived": sum(m.get("arrived", 0) for m in moves)},
+            # Counts and card numbers only. An admin never receives a name.
+            "checks": {"open": sum(c["status"] != "CLOSED" for c in checks), "safe": sum(c["status"] == "CLOSED" and c["outcome"] == "safe" for c in checks),
+                       "police": sum(bool(c.get("police_told")) for c in checks)},
+            "access": sorted(scan("ACCESS"), key=lambda e: e["entry_id"], reverse=True)[:15]}
+
+
+def admin_places(hub_id):
+    """Every place one hub looks after, most urgent first."""
+    must("HUBS", hub_id, "hub")
+    out = []
+    for d in scan("DROPS"):
+        if d["hub_id"] == hub_id:
+            need = open_need(d)
+            out.append({"drop_id": d["drop_id"], "name": d["name"], "type": d["type"], "people": people_in(d),
+                        "covered": d["covered"], "coming": d["incoming"].get("blanket", 0), "blankets": need["blanket"],
+                        "clothes": sum(q for i, q in need.items() if i != "blanket"), "condition": d["condition"],
+                        "verified": d["verified"], "last_checked": d["last_checked"], "stale": is_stale(d),
+                        "score": allocator.score(d, need)})
+    return {"places": sorted(out, key=lambda d: -d["score"]), "now": now()}
+
+
+def volunteer_view(me):
+    lock = get("RUNS", f"ACTIVE#{me['user']}")
+    offers, hubs, drops = store.offers_now()
+    moves, checks = scan("MOVES"), scan("CHECKS")
+    hub_names = {h["hub_id"]: h["name"] for h in hubs}
+    out = {"now": now(), "run": None, "vehicles": store.VEHICLES,
+           "hubs": sorted(({"hub_id": h["hub_id"], "name": h["name"]} for h in hubs), key=lambda h: h["name"]),
+           "areas": sorted(({"drop_id": d["drop_id"], "name": d["area"]} for d in drops
+                            if d["type"] in ("street", "transit") and not d["drop_id"].startswith("spot-")), key=lambda a: a["name"]),
+           # A women-only shelter's name is shown only after it has said yes.
+           "moves": [{"move_id": m["move_id"], "status": m["status"], "size": people._size(m), "arrive_by": m["arrive_by"], "hold_until": m["hold_until"],
+                      "to_id": m["to_id"], "to_name": "Women-only shelter" if m["to_women_only"] and m["status"] != "ACCEPTED" else m["to_name"],
+                      "place": (get("PRIVATE", m["to_id"]) or {}).get("place", "") if m["status"] == "ACCEPTED" else ""}
+                     for m in moves if m["by"] == me["user"] and (m["status"] in ("REQUESTED", "ACCEPTED") or m["at"] > now() - 6 * 3600)],
+           # Nothing here says who a check is about.
+           "checks": [{"check_id": c["check_id"], "hub": hub_names[c["hub_id"]], "status": c["status"]} for c in checks
+                      if c["status"] == "ASKED" or (c["volunteer"] == me["user"] and c["status"] in ("ACCEPTED", "BRIEFED"))]}
+    run = get("RUNS", lock["active_run"]) if lock else None
+    if run:
+        drop = next(d for d in drops if d["drop_id"] == run["drop_id"])
+        place = get("PRIVATE", run["drop_id"]) or {}
+        out["run"] = {**run, "place": place.get("place", ""), "contact": place.get("contact", ""),
+                      "people": {k: drop[k] for k in ("children", "adults", "seniors", "covered")}, "condition": drop["condition"]}
+    else:                                              # ten per hub is plenty to choose from, and a small download
+        seen = {}
+        out["offers"] = []
+        for o in offers:
+            store.add(seen, o["hub_id"], 1)
+            if seen[o["hub_id"]] <= 10:
+                out["offers"].append(store.public_offer(o, drops, hubs))
+    return out
+
+
+def hub_view(hub_id):
+    rows = scan("RUNS")
+    runs = sorted((r for r in rows if r["kind"] == "run" and r["hub_id"] == hub_id), key=lambda r: r["claimed_at"])
+
+    def pick(status, test=lambda r: True):
+        return [{k: r[k] for k in ("run_id", "volunteer_name", "drop_name", "lines", "total", "expires_at", "to_return", "vehicle")}
+                for r in runs if r["status"] == status and test(r)]
+    _, _, stock = all_hubs()
+    moving = [t for t in store.transfers(rows) if t["status"] == "MOVING"]
+    return {"now": now(), "hub": next(s for s in stock if s["hub_id"] == hub_id), "hubs": stock,
+            "pickups": pick("CLAIMED"), "out": pick("PICKED_UP"),
+            "returns": pick("DELIVERED", lambda r: r["to_return"] and "returned" not in r),
+            "arriving": [t for t in moving if t["to_hub"] == hub_id], "sending": [t for t in moving if t["from_hub"] == hub_id]}
+
+
+def shelter_view(me):
+    d = must("DROPS", me["scope"], "shelter")
+    runs = [r for r in scan("RUNS") if r.get("drop_id") == me["scope"] and r["kind"] == "run"]
+
+    def pick(rows):
+        return [{k: r[k] for k in ("run_id", "volunteer_name", "lines", "total", "status")} for r in rows]
+    mine = [p for p in scan("PEOPLE") if p["shelter_id"] == me["scope"]]
+    by_id = {p["person_id"]: p for p in mine}
+    moves, checks = scan("MOVES"), {c["check_id"]: c for c in scan("CHECKS")}
+
+    def names(m):
+        return [{"person_id": i, "name": (by_id.get(i) or get("PEOPLE", i) or {}).get("name", "")} for i in m["people"]]
+    show = ("move_id", "status", "men", "women", "children", "seniors", "extra", "needs", "from_name", "to_name", "by_name", "hold_until", "arrive_by")
+    coming = [m for m in moves if m["to_id"] == me["scope"] and m["status"] in ("REQUESTED", "ACCEPTED")]
+    leaving = [m for m in moves if m["from_id"] == me["scope"] and (m["status"] in ("REQUESTED", "ACCEPTED") or m["at"] > now() - 6 * 3600)]
+    return {"now": now(), "shelter": {**d, "beds_left": people.beds_left(d), "beds_stale": people.beds_stale(d), "open": open_need(d)},
+            "coming": pick(r for r in runs if r["status"] in ("CLAIMED", "PICKED_UP")),
+            "to_confirm": pick(r for r in runs if r["status"] == "DELIVERED" and "received" not in r),
+            "people": sorted(({k: p[k] for k in ("person_id", "name", "needs", "stays", "age", "children", "since", "last_seen", "leave_by", "status")}
+                              for p in mine if p["status"] in ("here", "moving")), key=lambda p: (p["name"] or "~").lower()),
+            "alerts": [{"person_id": p["person_id"], "name": p["name"], "why": why, "last_seen": p["last_seen"], "status": p["status"]}
+                       for p in mine if (why := people.alert_for(p))],
+            "checks": [{"person_id": p["person_id"], "name": p["name"], "reason": checks[p["check_id"]]["reason"],
+                        "status": checks[p["check_id"]]["status"], "opened_at": checks[p["check_id"]]["opened_at"],
+                        "dont_look": p["dont_look"]} for p in mine if p["check_id"] in checks],
+            # Needs come before the answer. Names come only after this shelter says yes.
+            "moves_in": [{**{k: m[k] for k in show}, "names": names(m) if m["status"] == "ACCEPTED" else []} for m in coming],
+            "moves_out": [{k: m[k] for k in show} for m in leaving]}
+
+
+def safety_view(hub_id):
+    """Open checks for this hub, without names. A card is opened one at a time and logged."""
+    hub = must("HUBS", hub_id, "hub")
+    mine = [c for c in scan("CHECKS") if c["hub_id"] == hub_id]
+    keep = ("check_id", "reason", "status", "opened_at", "shelter_name", "volunteer_name", "outcome")
+    return {"now": now(), "hub": hub["name"],
+            "checks": [{k: c[k] for k in keep} for c in sorted(mine, key=lambda c: c["opened_at"]) if c["status"] != "CLOSED"],
+            "closed": sum(c["status"] == "CLOSED" for c in mine)}
+
+
+def public_view():
+    """Totals by hub area only. Never a place where people sleep."""
+    drops, out = scan("DROPS"), []
+    for h in sorted(scan("HUBS"), key=lambda h: h["name"]):
+        mine = [d for d in drops if d["hub_id"] == h["hub_id"]]
+        out.append({"hub_id": h["hub_id"], "name": h["name"], "people": sum(map(people_in, mine)), "covered": sum(d["covered"] for d in mine)})
+    return {"zones": out, "delivered": sum(sum(d["given"].values()) for d in drops)}

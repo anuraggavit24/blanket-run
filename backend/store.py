@@ -1,0 +1,609 @@
+"""Every change to stock goes through here.
+
+Each change reads the rows it needs, works out the new rows, and writes them all
+in one DynamoDB transaction that only succeeds if no row changed in between
+(every row has a version number). If something did change, it starts again from
+fresh data. That is what stops two volunteers getting the same blankets.
+"""
+import os
+import random
+import time
+import uuid
+from decimal import Decimal
+
+import boto3
+from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
+from botocore.exceptions import ClientError
+
+import allocator
+from allocator import ITEMS, people_in
+
+KEY = {"HUBS": "hub_id", "DROPS": "drop_id", "PRIVATE": "drop_id", "RUNS": "run_id", "LEDGER": "entry_id",
+       "PEOPLE": "person_id", "MOVES": "move_id", "CHECKS": "check_id", "ACCESS": "entry_id"}
+T = {n: os.environ.get(f"{n}_TABLE", f"blanket-run-{n.lower()}") for n in KEY}
+CLAIM_MINUTES = int(os.environ.get("CLAIM_MINUTES", "20"))
+OVERDUE_MINUTES = 180
+VEHICLES = {"bike": 10, "car": 40, "tempo": 300}
+RECHECK_HOURS = {"shelter": 24, "home": 24, "street": 12, "transit": 4}
+
+_ser, _de = TypeSerializer(), TypeDeserializer()
+_client = None
+
+
+class Problem(Exception):
+    """Something the person using the app can act on."""
+    def __init__(self, message, status=400, **extra):
+        super().__init__(message)
+        self.message, self.status, self.extra = message, status, extra
+
+
+def db():
+    global _client
+    if _client is None:
+        _client = boto3.client("dynamodb")
+    return _client
+
+
+def now():
+    return int(time.time())
+
+
+def _plain(v):
+    if isinstance(v, Decimal):
+        return int(v) if v == v.to_integral_value() else float(v)
+    if isinstance(v, dict):
+        return {k: _plain(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_plain(x) for x in v]
+    return v
+
+
+def _pack(item):
+    return {k: _ser.serialize(Decimal(str(v)) if isinstance(v, float) else v) for k, v in item.items()}
+
+
+def _unpack(item):
+    return {k: _plain(_de.deserialize(v)) for k, v in item.items()}
+
+
+def get(table, key):
+    r = db().get_item(TableName=T[table], Key={KEY[table]: {"S": key}}, ConsistentRead=True)
+    return _unpack(r["Item"]) if "Item" in r else None
+
+
+def scan(table):
+    rows, start = [], {}
+    while True:
+        r = db().scan(TableName=T[table], ConsistentRead=True, **start)
+        rows += [_unpack(i) for i in r["Items"]]
+        if "LastEvaluatedKey" not in r:
+            return rows
+        start = {"ExclusiveStartKey": r["LastEvaluatedKey"]}
+
+
+# ---------- transaction building blocks ----------
+
+def create(table, item):
+    return {"Put": {"TableName": T[table], "Item": _pack({**item, "version": 1}),
+                    "ConditionExpression": f"attribute_not_exists({KEY[table]})"}}
+
+
+def save(table, item):
+    old = item["version"]
+    return {"Put": {"TableName": T[table], "Item": _pack({**item, "version": old + 1}),
+                    "ConditionExpression": "version = :v",
+                    "ExpressionAttributeValues": {":v": {"N": str(old)}}}}
+
+
+def unlock(volunteer, run_id):
+    """Let the volunteer take another run."""
+    return {"Delete": {"TableName": T["RUNS"], "Key": {"run_id": {"S": f"ACTIVE#{volunteer}"}},
+                       "ConditionExpression": "active_run = :r",
+                       "ExpressionAttributeValues": {":r": {"S": run_id}}}}
+
+
+def stamp():
+    return f"{time.time_ns():020d}-{uuid.uuid4().hex[:6]}"
+
+
+def entry(kind, actor, hub_id, items, change=0, run_id="", drop_id="", note=""):
+    """A ledger line. Lines are only ever added.
+
+    change: +1 the items joined what this hub holds, -1 they left it, 0 no effect.
+    A hub holds what is ready plus what is waiting to be washed.
+    """
+    return create("LEDGER", {"entry_id": stamp(), "at": now(), "kind": kind, "actor": actor, "hub_id": hub_id,
+                             "items": {i: q for i, q in items.items() if q}, "change": change,
+                             "run_id": run_id, "drop_id": drop_id, "note": note})
+
+
+def atomic(build, tries=8):
+    """build() returns (writes, result). Retried from the top if another change got in first."""
+    for attempt in range(tries):
+        writes, result = build()
+        if not writes:
+            return result
+        try:
+            db().transact_write_items(TransactItems=writes)
+            return result
+        except ClientError as e:
+            code = e.response["Error"]["Code"]
+            if code not in ("TransactionCanceledException", "TransactionInProgressException"):
+                raise
+            reasons = {r.get("Code") for r in e.response.get("CancellationReasons", [])}
+            if reasons - {"None", "ConditionalCheckFailed", "TransactionConflict", None}:
+                raise
+            time.sleep(random.uniform(0.01, 0.04) * (attempt + 1))
+    raise Problem("Lots of people are updating this right now. Try again.", 409)
+
+
+# ---------- checking what people send ----------
+
+def whole(value, name, low=0, high=5000):
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise Problem(f"{name} must be a whole number from {low} to {high}.")
+    return value
+
+
+def text(value, name, low=0, high=200):
+    value = " ".join(str(value or "").split())
+    if not low <= len(value) <= high:
+        raise Problem(f"{name} needs {low} to {high} characters." if low else f"{name} is too long.")
+    return value
+
+
+def an_item(value):
+    if value not in ITEMS:
+        raise Problem("Choose which item.")
+    return value
+
+
+def counts(values, lines, name, low=0):
+    """One whole number per line of a run."""
+    if not isinstance(values, list) or len(values) != len(lines):
+        raise Problem(f"{name}: fill in every line.")
+    return [whole(v, name, low) for v in values]
+
+
+def must(table, key, what):
+    row = get(table, key) if isinstance(key, str) and key else None
+    if not row or key.startswith("ACTIVE#"):
+        raise Problem(f"That {what} does not exist.", 404)
+    return row
+
+
+def a_run(run_id):
+    run = must("RUNS", run_id, "run")
+    if run["kind"] != "run":
+        raise Problem("That run does not exist.", 404)
+    return run
+
+
+def add(box, item, qty):
+    box[item] = box.get(item, 0) + qty
+
+
+def totals(lines, field="qty", by="item"):
+    out = {}
+    for x in lines:
+        add(out, x[by], x[field])
+    return out
+
+
+def set_people(drop, children, adults, seniors, covered):
+    """People and blankets at a place. The blanket need always follows from these."""
+    drop.update(children=children, adults=adults, seniors=seniors, covered=min(covered, children + adults + seniors))
+    drop["need"]["blanket"] = people_in(drop) - drop["covered"]
+
+
+def read_counts(body):
+    c = [whole(body.get(k), n) for k, n in (("children", "Children"), ("adults", "Adults"), ("seniors", "Seniors"))]
+    covered = whole(body.get("covered", 0), "Already have a blanket")
+    if covered > sum(c):
+        raise Problem("More people have blankets than people counted. Check the numbers.")
+    return (*c, covered)
+
+
+def offers_now():
+    hubs, drops = scan("HUBS"), scan("DROPS")
+    return allocator.build_plan(hubs, drops)[0], hubs, drops
+
+
+# ---------- volunteer ----------
+
+def claim(volunteer, name, run_id, drop_id, hub_id, lines, vehicle):
+    if vehicle not in VEHICLES:
+        raise Problem("Choose how you are travelling.")
+    if not isinstance(lines, list) or not 1 <= len(lines) <= 14 or not all(isinstance(x, dict) for x in lines):
+        raise Problem("Choose what to take.")
+    lines = [{"item": an_item(x.get("item")), "want": an_item(x.get("want")),
+              "qty": whole(x.get("qty"), "Quantity", 1)} for x in lines]
+    if len({(x["item"], x["want"]) for x in lines}) != len(lines):
+        raise Problem("The same item is listed twice. Refresh and try again.")
+    total = sum(x["qty"] for x in lines)
+    if total > VEHICLES[vehicle]:
+        raise Problem(f"A {vehicle} carries up to {VEHICLES[vehicle]} items.")
+    try:
+        uuid.UUID(run_id)
+    except (ValueError, TypeError, AttributeError):
+        raise Problem("Missing run ID. Refresh and try again.")
+
+    def build():
+        existing = get("RUNS", run_id)
+        if existing:                                   # the same tap, sent twice
+            if existing.get("volunteer") != volunteer:
+                raise Problem("Refresh and try again.", 409)
+            return [], existing
+        if get("RUNS", f"ACTIVE#{volunteer}"):
+            raise Problem("Finish your current run before you claim another.", 409)
+        offers, hubs, drops = offers_now()
+        match = next((o for o in offers if o["drop_id"] == drop_id and o["hub_id"] == hub_id), None)
+        offered = {(x["item"], x["want"]): x["qty"] for x in match["lines"]} if match else {}
+        if any(offered.get((x["item"], x["want"]), 0) < x["qty"] for x in lines):
+            options = [o for o in offers if o["drop_id"] != drop_id]
+            options.sort(key=lambda o: (o["hub_id"] != hub_id, -o["score"]))
+            raise Problem("Someone else claimed these first.", 409,
+                          next_offer=public_offer(options[0] if options else match, drops, hubs))
+        hub = next(h for h in hubs if h["hub_id"] == hub_id)
+        drop = next(d for d in drops if d["drop_id"] == drop_id)
+        for x in lines:
+            hub["stock"][x["item"]] -= x["qty"]
+            add(drop["incoming"], x["want"], x["qty"])
+        run = {"run_id": run_id, "kind": "run", "volunteer": volunteer, "volunteer_name": name, "vehicle": vehicle,
+               "hub_id": hub_id, "hub_name": hub["name"], "drop_id": drop_id, "drop_name": drop["name"],
+               "drop_type": drop["type"], "lines": lines, "total": total, "status": "CLAIMED",
+               "claimed_at": now(), "expires_at": now() + CLAIM_MINUTES * 60, "to_return": 0, "missing": 0, "lost": 0}
+        return [save("HUBS", hub), save("DROPS", drop), create("RUNS", run),
+                create("RUNS", {"run_id": f"ACTIVE#{volunteer}", "kind": "lock", "active_run": run_id}),
+                entry("RESERVED", volunteer, hub_id, totals(lines), -1, run_id, drop_id)], run
+    return atomic(build)
+
+
+def release(run_id, actor, status, only_volunteer=None):
+    """Give a claim back before pickup: cancelled by the volunteer, or timed out."""
+    def build():
+        run = a_run(run_id)
+        if only_volunteer and run["volunteer"] != only_volunteer:
+            raise Problem("That is not your run.", 403)
+        if run["status"] != "CLAIMED":
+            if status == "EXPIRED":
+                return [], run
+            raise Problem("This run has already been picked up.", 409)
+        if status == "EXPIRED" and run["expires_at"] > now():
+            return [], run
+        hub, drop = get("HUBS", run["hub_id"]), get("DROPS", run["drop_id"])
+        for x in run["lines"]:
+            hub["stock"][x["item"]] += x["qty"]
+            drop["incoming"][x["want"]] -= x["qty"]
+        run["status"] = status
+        return [save("HUBS", hub), save("DROPS", drop), save("RUNS", run), unlock(run["volunteer"], run_id),
+                entry("RELEASED", actor, run["hub_id"], totals(run["lines"]), 1, run_id, run["drop_id"], status.lower())], run
+    return atomic(build)
+
+
+def expire_old_claims():
+    done = 0
+    for run in scan("RUNS"):
+        if run.get("status") == "CLAIMED" and run["expires_at"] <= now():
+            done += release(run["run_id"], "system", "EXPIRED")["status"] == "EXPIRED"
+    return done
+
+
+def _street_condition(value):
+    if value not in ("roofed", "open"):
+        raise Problem("Say whether the spot has cover.")
+    return value
+
+
+def deliver(volunteer, run_id, body):
+    def build():
+        run = a_run(run_id)
+        if run["volunteer"] != volunteer:
+            raise Problem("That is not your run.", 403)
+        if run["status"] == "CLAIMED":
+            raise Problem("The hub has not confirmed your pickup yet.", 409)
+        if run["status"] != "PICKED_UP":
+            raise Problem("This run is already recorded.", 409)
+        lines = run["lines"]
+        given = counts(body.get("given"), lines, "Delivered")
+        lost = counts(body.get("lost"), lines, "Lost or damaged")
+        for x, g, gone in zip(lines, given, lost):
+            if g + gone > x["qty"]:
+                raise Problem(f"{ITEMS[x['item']]}: you collected {x['qty']}. Delivered and lost add up to {g + gone}.")
+            x.update(given=g, lost=gone, back=x["qty"] - g - gone)
+        drop = get("DROPS", run["drop_id"])
+        indoors = run["drop_type"] in ("shelter", "home")
+        if indoors:
+            if body.get("condition") not in ("heated", "sound", "damaged"):
+                raise Problem("Say what condition the building is in.")
+            drop["condition"] = body["condition"]
+        else:
+            set_people(drop, *read_counts(body))
+            drop["condition"] = _street_condition(body.get("condition"))
+        for x in lines:
+            drop["incoming"][x["want"]] -= x["qty"]
+            apply_gift(drop, x["want"], x["given"])
+        drop.update(verified=True, last_checked=now())
+        back, gone = sum(x["back"] for x in lines), sum(lost)
+        run.update(to_return=back, lost=gone, delivered_at=now(), status="DELIVERED" if back or indoors else "CLOSED")
+        writes = [save("DROPS", drop), save("RUNS", run),
+                  entry("DELIVERED", volunteer, run["hub_id"], totals(lines, "given"), 0, run_id, run["drop_id"])]
+        if gone:
+            writes.append(entry("LOST", volunteer, run["hub_id"], totals(lines, "lost"), 0, run_id, run["drop_id"]))
+        if not back:
+            writes.append(unlock(volunteer, run_id))
+        return writes, run
+    return atomic(build)
+
+
+def apply_gift(drop, want, qty):
+    """qty more (or fewer, if negative) of something has reached this place."""
+    add(drop["given"], want, qty)
+    if want == "blanket":
+        set_people(drop, drop["children"], drop["adults"], drop["seniors"], max(0, drop["covered"] + qty))
+    else:
+        drop["need"][want] = max(0, drop["need"].get(want, 0) - qty)
+
+
+def report_spot(volunteer, body):
+    """A volunteer found people sleeping somewhere that is not on the list."""
+    people = read_counts(body)
+    condition = _street_condition(body.get("condition"))
+    if body.get("type") not in ("street", "transit"):
+        raise Problem("Choose the kind of spot.")
+    place = text(body.get("place"), "Where exactly", 5)
+    near = must("DROPS", body.get("near"), "area")
+    if near["type"] not in ("street", "transit"):
+        raise Problem("Choose the nearest area.")
+    drop_id = f"spot-{uuid.uuid4().hex[:8]}"
+    drop = {"drop_id": drop_id, "name": f"New spot near {near['area']}", "area": near["area"], "type": body["type"],
+            "hub_id": near["hub_id"], "lat": near["lat"], "lng": near["lng"], "condition": condition,
+            "verified": False, "need": {}, "incoming": {}, "given": {}, "last_checked": now()}
+    set_people(drop, *people)
+    db().transact_write_items(TransactItems=[
+        create("DROPS", drop),
+        create("PRIVATE", {"drop_id": drop_id, "place": place, "contact": "", "reported_by": volunteer})])
+    return {"name": drop["name"], "hub_id": drop["hub_id"]}
+
+
+# ---------- hub ----------
+
+def handover(hub_id, actor, run_id, qtys):
+    def build():
+        run = a_run(run_id)
+        if run["hub_id"] != hub_id:
+            raise Problem("That run collects from a different hub.", 403)
+        if run["status"] != "CLAIMED":
+            raise Problem("This run is not waiting for pickup.", 409)
+        if run["expires_at"] <= now():
+            raise Problem("This claim ran out of time. Ask the volunteer to claim again.", 409)
+        qty = counts(qtys, run["lines"], "Count out")
+        if not sum(qty):
+            raise Problem("Nothing to hand over. Ask the volunteer to cancel the run.")
+        spare = []
+        for x, q in zip(run["lines"], qty):
+            if q > x["qty"]:
+                raise Problem(f"{ITEMS[x['item']]}: they claimed {x['qty']}. You cannot hand over more.")
+            spare.append({**x, "qty": x["qty"] - q})
+            x["qty"] = q
+        writes = []
+        if sum(x["qty"] for x in spare):
+            hub, drop = get("HUBS", hub_id), get("DROPS", run["drop_id"])
+            for x in spare:
+                hub["stock"][x["item"]] += x["qty"]
+                drop["incoming"][x["want"]] -= x["qty"]
+            writes += [save("HUBS", hub), save("DROPS", drop),
+                       entry("RELEASED", actor, hub_id, totals(spare), 1, run_id, run["drop_id"], "took fewer")]
+        run["lines"] = [x for x in run["lines"] if x["qty"]]
+        run.update(total=sum(qty), status="PICKED_UP", picked_up_at=now())
+        return writes + [save("RUNS", run), entry("PICKED_UP", actor, hub_id, totals(run["lines"]), 0, run_id, run["drop_id"])], run
+    return atomic(build)
+
+
+def take_return(hub_id, actor, run_id, unused, used):
+    """Unused items go back on the shelf. Anything used is washed first."""
+    def build():
+        run = a_run(run_id)
+        if run["hub_id"] != hub_id:
+            raise Problem("That run belongs to a different hub.", 403)
+        if run["status"] != "DELIVERED" or not run["to_return"] or "returned" in run:
+            raise Problem("Nothing is due back from this run.", 409)
+        clean, dirty = counts(unused, run["lines"], "Unused"), counts(used, run["lines"], "Used")
+        hub, back, gone = get("HUBS", hub_id), {}, {}
+        for x, c, d in zip(run["lines"], clean, dirty):
+            if c + d > x["back"]:
+                raise Problem(f"{ITEMS[x['item']]}: only {x['back']} are due back.")
+            hub["stock"][x["item"]] += c
+            add(hub["wash"], x["item"], d)
+            add(back, x["item"], c + d)
+            add(gone, x["item"], x["back"] - c - d)
+        run.update(returned=sum(back.values()), missing=sum(gone.values()))
+        if run["drop_type"] not in ("shelter", "home") or "received" in run:
+            run["status"] = "CLOSED"
+        writes = [save("HUBS", hub), save("RUNS", run), unlock(run["volunteer"], run_id),
+                  entry("RETURNED", actor, hub_id, back, 1, run_id, run["drop_id"])]
+        if run["missing"]:
+            writes.append(entry("MISSING", actor, hub_id, gone, 0, run_id, run["drop_id"]))
+        return writes, run
+    return atomic(build)
+
+
+def take_in(hub_id, actor, item, qty, used):
+    """A donation, or used items collected from a shelter. Used items are never reissued unwashed."""
+    an_item(item)
+    whole(qty, "How many", 1, 2000)
+    if not isinstance(used, bool):
+        raise Problem("Say whether they are clean or need washing.")
+
+    def build():
+        hub = must("HUBS", hub_id, "hub")
+        add(hub["wash" if used else "stock"], item, qty)
+        return [save("HUBS", hub), entry("DONATED", actor, hub_id, {item: qty}, 1, note="needs washing" if used else "")], hub
+    return atomic(build)
+
+
+def washed(hub_id, actor, item, clean, worn):
+    an_item(item)
+    whole(clean, "Clean and ready")
+    whole(worn, "Too worn to reuse")
+    if not clean + worn:
+        raise Problem("Enter how many came out of the wash.")
+
+    def build():
+        hub = must("HUBS", hub_id, "hub")
+        waiting = hub["wash"].get(item, 0)
+        if clean + worn > waiting:
+            raise Problem(f"Only {waiting} of these are waiting to be washed.")
+        hub["wash"][item] = waiting - clean - worn
+        add(hub["stock"], item, clean)
+        writes = [save("HUBS", hub), entry("WASHED", actor, hub_id, {item: clean}, 0)]
+        if worn:
+            writes.append(entry("WORN_OUT", actor, hub_id, {item: worn}, -1))
+        return writes, hub
+    return atomic(build)
+
+
+def receive_transfer(hub_id, actor, run_id, items):
+    if not isinstance(items, dict):
+        raise Problem("Count every item.")
+
+    def build():
+        t = must("RUNS", run_id, "delivery")
+        if t["kind"] != "transfer" or t["to_hub"] != hub_id:
+            raise Problem("That delivery is for a different hub.", 403)
+        if t["status"] != "MOVING":
+            raise Problem("This delivery is already counted.", 409)
+        hub, got, gone = get("HUBS", hub_id), {}, {}
+        for i, sent in t["items"].items():
+            got[i] = whole(items.get(i), ITEMS[i], 0, sent)
+            gone[i] = sent - got[i]
+            add(hub["stock"], i, got[i])
+        t.update(status="CLOSED", received=got, missing=sum(gone.values()))
+        writes = [save("HUBS", hub), save("RUNS", t), entry("MOVED_IN", actor, hub_id, got, 1, run_id)]
+        if t["missing"]:
+            writes.append(entry("MISSING", actor, hub_id, gone, 0, run_id, note=f"on the way from {t['from_name']}"))
+        return writes, t
+    return atomic(build)
+
+
+# ---------- shelter supplies ----------
+
+def confirm_receipt(drop_id, actor, run_id, received):
+    def build():
+        run = a_run(run_id)
+        if run["drop_id"] != drop_id:
+            raise Problem("That delivery is for a different shelter.", 403)
+        if run["status"] != "DELIVERED" or "received" in run:
+            raise Problem("There is nothing to confirm for this delivery.", 409)
+        got = counts(received, run["lines"], "Received")
+        drop, differs = get("DROPS", drop_id), False
+        for x, q in zip(run["lines"], got):
+            if q != x["given"]:                        # trust the shelter's count for what is still needed
+                apply_gift(drop, x["want"], q - x["given"])
+                differs = True
+            x["received"] = q
+        run["received"] = sum(got)
+        if not run["to_return"] or "returned" in run:
+            run["status"] = "CLOSED"
+        writes = [save("RUNS", run), entry("RECEIVED", actor, run["hub_id"], totals(run["lines"], "received"), 0, run_id, drop_id)]
+        return writes + ([save("DROPS", drop)] if differs else []), run
+    return atomic(build)
+
+
+# ---------- admin ----------
+
+def transfers(rows):
+    return [r for r in rows if r["kind"] == "transfer"]
+
+
+def on_the_road(rows):
+    out = {}
+    for t in transfers(rows):
+        if t["status"] == "MOVING":
+            for i, q in t["items"].items():
+                add(out, (t["to_hub"], i), q)
+    return out
+
+
+def approve(actor, suggestion_id):
+    def build():
+        hubs, drops = scan("HUBS"), scan("DROPS")
+        s = next((x for x in allocator.suggest(hubs, drops, on_the_road(scan("RUNS"))) if x["id"] == suggestion_id), None)
+        if not s:
+            raise Problem("Stock has changed since you saw this. Look at the new suggestions.", 409)
+        by_id = {h["hub_id"]: h for h in hubs}
+        giver = by_id[s["from_hub"]]
+        for i, q in s["items"].items():
+            giver["stock"][i] -= q
+        run_id = str(uuid.uuid4())
+        t = {"run_id": run_id, "kind": "transfer", "status": "MOVING", "from_hub": s["from_hub"], "to_hub": s["to_hub"],
+             "from_name": giver["name"], "to_name": by_id[s["to_hub"]]["name"], "items": s["items"], "total": s["total"],
+             "started_at": now(), "missing": 0}
+        # The receiving hub's row is checked too, so the same gap cannot be filled twice at once.
+        return [save("HUBS", giver), save("HUBS", by_id[s["to_hub"]]), create("RUNS", t),
+                entry("MOVED_OUT", actor, s["from_hub"], s["items"], -1, run_id, note=f"to {t['to_name']}")], t
+    return atomic(build)
+
+
+def adjust(actor, hub_id, item, change, why):
+    """Correct a hub's stock. Adds a ledger line; never edits an old one."""
+    an_item(item)
+    if isinstance(change, bool) or not isinstance(change, int) or not change or abs(change) > 2000:
+        raise Problem("Enter how many to add or remove.")
+    why = text(why, "Why", 5)
+
+    def build():
+        hub = must("HUBS", hub_id, "hub")
+        if hub["stock"].get(item, 0) + change < 0:
+            raise Problem(f"That would leave less than zero. There are {hub['stock'].get(item, 0)}.")
+        add(hub["stock"], item, change)
+        return [save("HUBS", hub), entry("ADJUSTED", actor, hub_id, {item: abs(change)}, 1 if change > 0 else -1, note=why)], hub
+    return atomic(build)
+
+
+def find_flags(hubs, drops, runs, ledger):
+    flags = []
+
+    def flag(level, title, detail):
+        flags.append({"level": level, "title": title, "detail": detail})
+    for h in hubs:
+        for i, name in ITEMS.items():
+            booked = sum(e["change"] * e["items"].get(i, 0) for e in ledger if e["hub_id"] == h["hub_id"])
+            actual = h["stock"].get(i, 0) + h["wash"].get(i, 0)
+            if booked != actual:
+                flag("high", f"{h['name']} stock does not add up", f"{name}: the ledger says {booked}, the hub shows {actual}.")
+    for r in runs:
+        if r["kind"] == "transfer":
+            if r["missing"]:
+                flag("high", f"{r['missing']} went missing between hubs", f"{r['from_name']} to {r['to_name']}")
+            continue
+        if r["kind"] != "run":
+            continue
+        who = f"{r['volunteer_name']}, {r['drop_name']}"
+        bad = [f"{ITEMS[x['item']]}: volunteer {x['given']}, shelter {x['received']}"
+               for x in r["lines"] if "received" in x and x["received"] != x["given"]]
+        if bad:
+            flag("high", "Delivery counts do not match", f"{who}. {'; '.join(bad)}.")
+        if r["missing"]:
+            flag("high", f"{r['missing']} not returned to the hub", who)
+        if r["lost"]:
+            flag("check", f"{r['lost']} reported lost or damaged", who)
+        if r["status"] == "PICKED_UP" and r["picked_up_at"] < now() - OVERDUE_MINUTES * 60:
+            flag("check", "Run is overdue", f"{who}. {r['total']} items still out.")
+    for d in drops:
+        people, given = people_in(d), d["given"].get("blanket", 0)
+        if d["type"] in ("street", "transit") and given >= 5 and given > people * 1.5:
+            flag("check", f"{d['name']} has had more blankets than people",
+                 f"{given} given, {people} people at the last count. People may have moved on, or blankets may be going missing.")
+        if d.get("turned_away"):
+            flag("check", f"{d['name']}: {d['turned_away']} told there was no bed",
+                 "The shelter had said beds were free. Its count needs checking.")
+    return sorted(flags, key=lambda f: f["level"] != "high")
+
+
+def public_offer(offer, drops, hubs):
+    if not offer:
+        return None
+    d = next(x for x in drops if x["drop_id"] == offer["drop_id"])
+    h = next(x for x in hubs if x["hub_id"] == offer["hub_id"])
+    return {**offer, "name": d["name"], "type": d["type"], "area": d["area"], "hub_name": h["name"]}

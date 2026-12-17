@@ -1,0 +1,192 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Blanket Run. Blankets, warm clothes and safe beds for people without a home.
+
+Parameters:
+  DemoMode:
+    Type: String
+    Default: "on"
+    AllowedValues: ["on", "off"]
+    Description: One-click demo sign-in. Turn off before real use.
+  ClaimMinutes:
+    Type: Number
+    Default: 20
+    Description: How long a volunteer has to collect before a claim is released.
+
+Resources:
+  # ---------- data ----------
+  HubsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: hub_id, AttributeType: S}]
+      KeySchema: [{AttributeName: hub_id, KeyType: HASH}]
+  DropsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: drop_id, AttributeType: S}]
+      KeySchema: [{AttributeName: drop_id, KeyType: HASH}]
+  PrivateTable:             # exact places, kept apart from everything else
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: drop_id, AttributeType: S}]
+      KeySchema: [{AttributeName: drop_id, KeyType: HASH}]
+  RunsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: run_id, AttributeType: S}]
+      KeySchema: [{AttributeName: run_id, KeyType: HASH}]
+  LedgerTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: entry_id, AttributeType: S}]
+      KeySchema: [{AttributeName: entry_id, KeyType: HASH}]
+  PeopleTable:            # person cards. Deleted by DynamoDB a year after the last visit
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: person_id, AttributeType: S}]
+      KeySchema: [{AttributeName: person_id, KeyType: HASH}]
+      TimeToLiveSpecification: {AttributeName: delete_after, Enabled: true}
+  MovesTable:             # groups going from one shelter to another
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: move_id, AttributeType: S}]
+      KeySchema: [{AttributeName: move_id, KeyType: HASH}]
+  ChecksTable:            # safety checks. Hold a card number, never a name
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: check_id, AttributeType: S}]
+      KeySchema: [{AttributeName: check_id, KeyType: HASH}]
+  AccessTable:            # who opened which card, and why
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: entry_id, AttributeType: S}]
+      KeySchema: [{AttributeName: entry_id, KeyType: HASH}]
+
+  # ---------- sign-in ----------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: true}
+      Schema:
+        - {Name: scope, AttributeDataType: String, Mutable: true}
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ExplicitAuthFlows: [ALLOW_ADMIN_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      ReadAttributes: [name, "custom:scope"]
+      WriteAttributes: [name]                  # nobody can change which hub or shelter they belong to
+      IdTokenValidity: 8
+      AccessTokenValidity: 8
+      TokenValidityUnits: {IdToken: hours, AccessToken: hours}
+
+  # ---------- API ----------
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: [GET, POST]
+        AllowHeaders: [content-type, authorization]
+        MaxAge: 600
+      DefaultRouteSettings: {ThrottlingBurstLimit: 60, ThrottlingRateLimit: 30}   # a ceiling on surprise bills
+      Auth:
+        DefaultAuthorizer: SignedIn
+        Authorizers:
+          SignedIn:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience: [!Ref UserPoolClient]
+
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {RetentionInDays: 14}
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: app.handler
+      Runtime: python3.13
+      Architectures: [arm64]
+      MemorySize: 512
+      Timeout: 15
+      LoggingConfig: {LogGroup: !Ref ApiLogs}
+      Environment:
+        Variables:
+          HUBS_TABLE: !Ref HubsTable
+          DROPS_TABLE: !Ref DropsTable
+          PRIVATE_TABLE: !Ref PrivateTable
+          RUNS_TABLE: !Ref RunsTable
+          LEDGER_TABLE: !Ref LedgerTable
+          PEOPLE_TABLE: !Ref PeopleTable
+          MOVES_TABLE: !Ref MovesTable
+          CHECKS_TABLE: !Ref ChecksTable
+          ACCESS_TABLE: !Ref AccessTable
+          USER_POOL_ID: !Ref UserPool
+          CLIENT_ID: !Ref UserPoolClient
+          DEMO_MODE: !Ref DemoMode
+          DEMO_PASSWORD_PARAM: !Sub /${AWS::StackName}/demo-password
+          CLAIM_MINUTES: !Ref ClaimMinutes
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Scan, dynamodb:PutItem]
+              Resource: [!GetAtt HubsTable.Arn, !GetAtt DropsTable.Arn, !GetAtt PrivateTable.Arn, !GetAtt RunsTable.Arn,
+                         !GetAtt PeopleTable.Arn, !GetAtt MovesTable.Arn, !GetAtt ChecksTable.Arn]
+            - Effect: Allow                     # to free a volunteer for another run, and to remove a card when asked
+              Action: dynamodb:DeleteItem
+              Resource: [!GetAtt RunsTable.Arn, !GetAtt PeopleTable.Arn]
+            - Effect: Allow                     # no delete and no update: the app cannot remove history
+              Action: [dynamodb:Scan, dynamodb:PutItem]
+              Resource: [!GetAtt LedgerTable.Arn, !GetAtt AccessTable.Arn]
+            - Effect: Allow
+              Action: cognito-idp:AdminInitiateAuth
+              Resource: !GetAtt UserPool.Arn
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/demo-password
+      Events:
+        Stats:
+          Type: HttpApi
+          Properties: {ApiId: !Ref Api, Method: GET, Path: /stats, Auth: {Authorizer: NONE}}
+        DemoLogin:
+          Type: HttpApi
+          Properties: {ApiId: !Ref Api, Method: POST, Path: /demo-login, Auth: {Authorizer: NONE}}
+        Read:
+          Type: HttpApi
+          Properties: {ApiId: !Ref Api, Method: GET, Path: "/{proxy+}"}
+        Write:
+          Type: HttpApi
+          Properties: {ApiId: !Ref Api, Method: POST, Path: "/{proxy+}"}
+        ExpireClaims:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(1 minute)
+            Input: '{"task": "expire-claims"}'
+            RetryPolicy: {MaximumRetryAttempts: 0}
+
+Outputs:
+  ApiUrl: {Value: !Sub "https://${Api}.execute-api.${AWS::Region}.amazonaws.com"}
+  UserPoolId: {Value: !Ref UserPool}
+  HubsTable: {Value: !Ref HubsTable}
+  DropsTable: {Value: !Ref DropsTable}
+  PrivateTable: {Value: !Ref PrivateTable}
+  RunsTable: {Value: !Ref RunsTable}
+  LedgerTable: {Value: !Ref LedgerTable}
+  PeopleTable: {Value: !Ref PeopleTable}
+  MovesTable: {Value: !Ref MovesTable}
+  ChecksTable: {Value: !Ref ChecksTable}
+  AccessTable: {Value: !Ref AccessTable}

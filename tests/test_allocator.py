@@ -1,0 +1,66 @@
+import random
+import allocator as a
+
+
+def drop(i="d", need=10, kids=0, adults=10, seniors=0, cond="sound", hub="h", **clothes):
+    return dict(drop_id=i, name=i, type="street", hub_id=hub, children=kids, adults=adults, seniors=seniors,
+                need={"blanket": need, **clothes}, incoming={}, condition=cond, verified=True)
+
+
+def hub(i="h", blankets=0, lat=28.6, lng=77.2, **stock):
+    return dict(hub_id=i, name=i, stock={"blanket": blankets, **stock}, lat=lat, lng=lng)
+
+
+def test_worked_example():
+    heated, broken = drop("A", 20, adults=20, cond="heated"), drop("B", 25, kids=15, adults=0, seniors=10, cond="damaged")
+    assert a.score(heated) == 16 and a.score(broken) == 48.75
+    assert a.distribute(30, [(d["drop_id"], d["need"]["blanket"], a.weight(d)) for d in (heated, broken)]) == {"A": 7, "B": 23}
+
+
+def test_unchecked_damage_counts_for_less():
+    d = drop(cond="damaged")
+    assert a.score(dict(d, verified=False)) < a.score(d)
+
+
+def test_never_over_need_over_stock_or_skipped():
+    rnd = random.Random(1)
+    for _ in range(500):
+        wants = [(str(i), rnd.randint(0, 40), rnd.uniform(.8, 2.7)) for i in range(rnd.randint(1, 8))]
+        stock, need = rnd.randint(0, 120), {i: n for i, n, _ in wants if n}
+        got = a.distribute(stock, wants)
+        assert sum(got.values()) == min(stock, sum(need.values()))
+        assert all(0 <= got[k] <= need[k] for k in need)
+        if stock >= len(need):
+            assert all(got[k] >= 1 for k in need)
+
+
+def test_one_size_up_never_down_and_own_size_first():
+    plan = lambda h, *d: a.build_plan([h], list(d))[0]
+    assert plan(hub(am=5), drop("A", 0, **{"as": 3}))[0]["lines"] == [{"item": "am", "want": "as", "qty": 3}]
+    assert plan(hub(**{"as": 5}), drop("A", 0, am=3)) == []
+    both = {o["drop_id"]: o["total"] for o in plan(hub(am=4), drop("A", 0, **{"as": 9}), drop("B", 0, am=3))}
+    assert both == {"A": 1, "B": 3}
+    assert plan(hub(al=5), drop("A", 0, **{"as": 3})) == []          # two sizes up is not a fit
+
+
+def test_what_is_on_the_way_is_not_sent_twice():
+    d = dict(drop("A", 10), incoming={"blanket": 10})
+    assert a.build_plan([hub(blankets=50)], [d])[0] == []
+
+
+def test_moves_only_spare_stock_shared_fairly_from_the_nearest():
+    hubs = [hub("full", 220, lat=28.7), hub("far", 220, lat=29.9), hub("b", 0), hub("c", 0)]
+    s = a.suggest(hubs, [drop("F", 20, adults=20, hub="full"), drop("B", 300, adults=300, hub="b"), drop("C", 300, adults=300, hub="c")])
+    got = {}
+    for x in s:
+        got[x["to_hub"]] = got.get(x["to_hub"], 0) + x["total"]
+    assert abs(got["b"] - got["c"]) < a.MIN_TRIP                       # a leftover too small for a trip waits
+    sent = sum(x["total"] for x in s if x["from_hub"] == "full")
+    assert sent == 220 - 20 - 22                                     # its own area and 10% stay behind
+    near = [hub("near", 100, lat=28.61), hub("far", 100, lat=29.9), hub("b", 0)]
+    assert a.suggest(near, [drop("B", 60, adults=60, hub="b")])[0]["from_hub"] == "near"
+
+
+def test_a_move_on_the_road_is_not_suggested_again():
+    hubs, d = [hub("full", 200), hub("b", 0)], drop("B", 60, adults=60, hub="b")
+    assert a.suggest(hubs, [d]) and not a.suggest(hubs, [d], {("b", "blanket"): 60})

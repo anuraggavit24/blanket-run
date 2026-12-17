@@ -1,0 +1,197 @@
+import random
+import uuid
+import pytest
+from allocator import ITEMS, ONE_UP
+from store import Problem
+
+HUB, SHELTER = "kashmere-gate", "place-001"
+new = lambda: str(uuid.uuid4())
+
+
+def street(net):
+    return next(o["drop_id"] for o in net.offers_now()[0] if o["hub_id"] == HUB and net.get("DROPS", o["drop_id"])["type"] == "street")
+
+
+def claim(net, who="asha", drop=SHELTER, limit=10, run=None, vehicle="bike"):
+    o = next(o for o in net.offers_now()[0] if o["drop_id"] == drop)
+    lines, room = [], limit
+    for x in o["lines"]:
+        if room:
+            lines.append({**x, "qty": min(room, x["qty"])})
+            room -= lines[-1]["qty"]
+    return net.claim(who, who.title(), run or new(), drop, o["hub_id"], lines, vehicle)
+
+
+def same(run, value=0):
+    return [value] * len(run["lines"])
+
+
+def full(run):
+    return [x["qty"] for x in run["lines"]]
+
+
+def books_balance(net):
+    """Every item that ever came in is somewhere we can name."""
+    hubs, led, rows = net.scan("HUBS"), net.scan("LEDGER"), net.scan("RUNS")
+    for h in hubs:
+        for i in ITEMS:
+            held = h["stock"].get(i, 0) + h["wash"].get(i, 0)
+            assert h["stock"].get(i, 0) >= 0 and h["wash"].get(i, 0) >= 0
+            assert held == sum(e["change"] * e["items"].get(i, 0) for e in led if e["hub_id"] == h["hub_id"]), (h["name"], i)
+    came_in = sum(sum(e["items"].values()) * e["change"] for e in led if e["kind"] in ("DONATED", "ADJUSTED", "WORN_OUT"))
+    held = sum(sum(h["stock"].values()) + sum(h["wash"].values()) for h in hubs)
+    out = 0
+    for r in rows:
+        if r["kind"] == "transfer":
+            out += r["total"] if r["status"] == "MOVING" else r["missing"]
+        elif r["kind"] == "run" and r["status"] in ("CLAIMED", "PICKED_UP"):
+            out += r["total"]
+        elif r["kind"] == "run" and r["status"] in ("DELIVERED", "CLOSED"):
+            out += sum(x["given"] + x["lost"] for x in r["lines"]) + r["missing"] + (r["to_return"] if "returned" not in r else 0)
+    assert came_in == held + out
+    for d in net.scan("DROPS"):
+        people = d["children"] + d["adults"] + d["seniors"]
+        assert 0 <= d["covered"] <= people and d["need"]["blanket"] == people - d["covered"]
+        for i in ITEMS:
+            assert d["incoming"].get(i, 0) == sum(x["qty"] for r in rows if r.get("drop_id") == d["drop_id"]
+                                                  and r["status"] in ("CLAIMED", "PICKED_UP") for x in r["lines"] if x["want"] == i)
+
+
+def test_two_people_claim_the_same_blankets(net, monkeypatch):
+    """Ravi's claim lands after Asha has read the data but before she writes."""
+    spot, real, raced = street(net), net.db().transact_write_items, []
+    o = next(o for o in net.offers_now()[0] if o["drop_id"] == spot)
+
+    def slow(**kw):
+        if not raced:
+            raced.append(1)
+            net.claim("ravi", "Ravi", new(), spot, HUB, o["lines"], "tempo")
+        return real(**kw)
+    monkeypatch.setattr(net.db(), "transact_write_items", slow)
+    with pytest.raises(Problem) as e:
+        net.claim("asha", "Asha", new(), spot, HUB, o["lines"], "tempo")
+    assert e.value.status == 409 and e.value.extra["next_offer"]["drop_id"] != spot
+    assert [r["volunteer"] for r in net.scan("RUNS") if r["kind"] == "run"] == ["ravi"]
+    books_balance(net)
+
+
+def test_double_tap_claims_once_and_one_run_at_a_time(net):
+    run = new()
+    assert claim(net, run=run)["lines"] == claim(net, run=run)["lines"]
+    assert len([r for r in net.scan("RUNS") if r["kind"] == "run"]) == 1
+    with pytest.raises(Problem):
+        claim(net, drop=street(net))
+    books_balance(net)
+
+
+def test_a_bike_cannot_take_a_tempo_load(net):
+    with pytest.raises(Problem):
+        claim(net, limit=11)
+
+
+def test_short_pickup_return_wash_and_mismatch(net):
+    r = claim(net)
+    rid = r["run_id"]
+    for bad in (lambda: net.deliver("asha", rid, {"given": full(r), "lost": same(r), "condition": "sound"}),   # not collected
+                lambda: net.handover("narela", "x", rid, full(r))):                                            # wrong hub
+        with pytest.raises(Problem):
+            bad()
+    r = net.handover(HUB, "hub", rid, [8] + same(r)[1:]); books_balance(net)
+    assert r["total"] == 8
+    with pytest.raises(Problem):
+        net.deliver("asha", rid, {"given": [9], "lost": [0], "condition": "sound"})
+    net.deliver("asha", rid, {"given": [4], "lost": [1], "condition": "damaged"}); books_balance(net)
+    with pytest.raises(Problem):
+        claim(net, drop=street(net))                                     # items still owed
+    before = net.get("HUBS", HUB)
+    net.take_return(HUB, "hub", rid, [1], [1]); books_balance(net)
+    after = net.get("HUBS", HUB)
+    item = r["lines"][0]["item"]
+    assert after["stock"][item] == before["stock"][item] + 1 and after["wash"][item] == before["wash"][item] + 1
+    assert net.confirm_receipt(SHELTER, "s", rid, [3])["status"] == "CLOSED"; books_balance(net)
+    import views
+    titles = {f["title"] for f in views.admin_view()["flags"]}
+    assert {"Delivery counts do not match", "1 not returned to the hub", "1 reported lost or damaged"} <= titles
+
+
+def test_used_items_cannot_be_offered_until_washed(net):
+    hub = net.get("HUBS", HUB)
+    hub["stock"], hub["wash"] = dict.fromkeys(ITEMS, 0), dict.fromkeys(ITEMS, 0)
+    net.db().put_item(TableName=net.T["HUBS"], Item=net._pack(hub))
+    net.take_in(HUB, "hub", "blanket", 30, True)
+    assert not [o for o in net.offers_now()[0] if o["hub_id"] == HUB]
+    with pytest.raises(Problem):
+        net.washed(HUB, "hub", "blanket", 30, 1)
+    net.washed(HUB, "hub", "blanket", 25, 5)
+    assert sum(o["total"] for o in net.offers_now()[0] if o["hub_id"] == HUB) == 25
+
+
+def test_street_recount_on_delivery(net):
+    spot = street(net)
+    r = claim(net, drop=spot)
+    net.handover(HUB, "hub", r["run_id"], full(r))
+    net.deliver("asha", r["run_id"], dict(given=full(r), lost=same(r), children=2, adults=10, seniors=3, covered=1, condition="open"))
+    d = net.get("DROPS", spot)
+    blankets = sum(x["qty"] for x in r["lines"] if x["want"] == "blanket")
+    assert (d["covered"], d["need"]["blanket"]) == (1 + blankets, 14 - blankets)
+    books_balance(net)
+
+
+def test_expiry_frees_stock_but_never_after_pickup(net, monkeypatch):
+    a, b = claim(net), claim(net, "ravi", street(net))
+    net.handover(HUB, "hub", b["run_id"], full(b))
+    real = net.now()
+    monkeypatch.setattr(net, "now", lambda: real + 9999)
+    with pytest.raises(Problem):
+        net.handover(HUB, "hub", a["run_id"], full(a))
+    assert net.expire_old_claims() == 1 and net.expire_old_claims() == 0
+    assert net.get("RUNS", a["run_id"])["status"] == "EXPIRED" and net.get("RUNS", b["run_id"])["status"] == "PICKED_UP"
+    books_balance(net)
+
+
+def test_hub_to_hub_move_is_counted_at_both_ends(net):
+    import views
+    s = views.admin_view()["suggestions"][0]
+    t = net.approve("admin", s["id"]); books_balance(net)
+    with pytest.raises(Problem):
+        net.approve("admin", s["id"])
+    with pytest.raises(Problem):
+        net.receive_transfer(s["from_hub"], "x", t["run_id"], s["items"])
+    item = next(iter(s["items"]))
+    net.receive_transfer(s["to_hub"], "x", t["run_id"], {**s["items"], item: s["items"][item] - 2}); books_balance(net)
+    assert "2 went missing between hubs" in {f["title"] for f in views.admin_view()["flags"]}
+
+
+def test_random_night_always_balances(net):
+    import views
+    rnd = random.Random(7)
+    hubs = [h["hub_id"] for h in net.scan("HUBS")]
+    for n in range(260):
+        runs = [r for r in net.scan("RUNS") if r["kind"] == "run"]
+        r = rnd.choice(runs) if runs else None
+        some = lambda: [rnd.randint(0, x["qty"]) for x in r["lines"]]
+        try:
+            act = rnd.randrange(10)
+            if act < 2:
+                o = rnd.choice(net.offers_now()[0])
+                claim(net, f"v{rnd.randrange(6)}", o["drop_id"], rnd.randint(1, 60), vehicle="tempo")
+            elif act == 2: net.take_in(rnd.choice(hubs), "h", rnd.choice(list(ITEMS)), rnd.randint(1, 30), rnd.random() > .5)
+            elif act == 3 and r: net.handover(r["hub_id"], "h", r["run_id"], some())
+            elif act == 4 and r: net.deliver(r["volunteer"], r["run_id"], dict(given=some(), lost=[rnd.randint(0, 1) for _ in r["lines"]],
+                    children=rnd.randint(0, 9), adults=rnd.randint(1, 9), seniors=3, covered=1,
+                    condition="sound" if r["drop_type"] in ("shelter", "home") else "open"))
+            elif act == 5 and r: net.take_return(r["hub_id"], "h", r["run_id"], some(), some())
+            elif act == 6 and r: net.confirm_receipt(r["drop_id"], "s", r["run_id"], some())
+            elif act == 7 and r: net.release(r["run_id"], r["volunteer"], "CANCELLED", r["volunteer"])
+            elif act == 8: net.washed(rnd.choice(hubs), "h", rnd.choice(list(ITEMS)), rnd.randint(0, 9), rnd.randint(0, 2))
+            elif act == 9 and n % 5 == 0:
+                s = views.admin_view()["suggestions"]
+                if s: net.approve("a", rnd.choice(s)["id"])
+        except Problem:
+            pass
+    books_balance(net)
+
+
+def test_every_size_up_is_bigger():
+    order = list(ITEMS)[1:]
+    assert all(order.index(b) == order.index(a) + 1 for a, b in ONE_UP.items())

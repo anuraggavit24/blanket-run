@@ -1,0 +1,6 @@
+__pycache__/
+.pytest_cache/
+.aws-sam/
+.venv/
+*.pyc
+.env

@@ -1,0 +1,141 @@
+"""The API. Works out who is asking and what they may do, then calls store.py."""
+import base64
+import json
+import os
+import re
+
+import boto3
+
+import people
+import store
+import views
+from store import Problem
+
+_demo_password = None
+
+
+def who(event):
+    """Identity comes from the Cognito token, which API Gateway has already checked."""
+    claims = event.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
+    if not claims:
+        raise Problem("Please sign in.", 401)
+    groups = re.findall(r"[a-z]+", str(claims.get("cognito:groups", "")))
+    role = next((r for r in ("admin", "volunteer", "hub", "safety", "shelter") if r in groups), None)
+    if not role:
+        raise Problem("This account has no role yet. Ask an admin.", 403)
+    return {"user": claims["cognito:username"], "role": role,
+            "name": claims.get("name", claims["cognito:username"]), "scope": claims.get("custom:scope", "")}
+
+
+def demo_login(body):
+    """One-click sign-in for the demo accounts. Turn off with DEMO_MODE=off."""
+    global _demo_password
+    if os.environ.get("DEMO_MODE", "on") != "on":
+        raise Problem("Demo sign-in is switched off.", 403)
+    user = str(body.get("user", ""))
+    if not re.fullmatch(r"demo-[a-z0-9-]{2,30}", user):
+        raise Problem("Choose one of the demo accounts.")
+    if _demo_password is None:
+        _demo_password = boto3.client("ssm").get_parameter(
+            Name=os.environ["DEMO_PASSWORD_PARAM"], WithDecryption=True)["Parameter"]["Value"]
+    r = boto3.client("cognito-idp").admin_initiate_auth(
+        UserPoolId=os.environ["USER_POOL_ID"], ClientId=os.environ["CLIENT_ID"],
+        AuthFlow="ADMIN_USER_PASSWORD_AUTH",
+        AuthParameters={"USERNAME": user, "PASSWORD": _demo_password})
+    return {"token": r["AuthenticationResult"]["IdToken"]}
+
+
+# (method, path pattern, role or roles, action). Role None means no sign-in needed.
+ROUTES = [
+    ("GET", r"/stats", None, lambda me, b: views.public_view()),
+    ("POST", r"/demo-login", None, lambda me, b: demo_login(b)),
+
+    ("GET", r"/admin", "admin", lambda me, b: views.admin_view()),
+    ("GET", r"/admin/hub/([\w-]+)", "admin", lambda me, b, h: views.admin_places(h)),
+    ("POST", r"/admin/approve", "admin", lambda me, b: store.approve(me["user"], b.get("id"))),
+    ("POST", r"/admin/adjust", "admin", lambda me, b: store.adjust(
+        me["user"], b.get("hub_id"), b.get("item"), b.get("change"), b.get("why"))),
+
+    ("GET", r"/volunteer", "volunteer", lambda me, b: views.volunteer_view(me)),
+    ("POST", r"/runs", "volunteer", lambda me, b: store.claim(
+        me["user"], me["name"], b.get("run_id"), b.get("drop_id"), b.get("hub_id"), b.get("lines"), b.get("vehicle"))),
+    ("POST", r"/runs/([\w-]+)/cancel", "volunteer", lambda me, b, r: store.release(r, me["user"], "CANCELLED", me["user"])),
+    ("POST", r"/runs/([\w-]+)/deliver", "volunteer", lambda me, b, r: store.deliver(me["user"], r, b)),
+    ("POST", r"/spots", "volunteer", lambda me, b: store.report_spot(me["user"], b)),
+    ("POST", r"/beds/feedback", "volunteer", lambda me, b: people.bed_feedback(b)),
+    ("POST", r"/checks/([\w-]+)/accept", "volunteer", lambda me, b, c: people.accept_check(me, c)),
+    ("POST", r"/checks/([\w-]+)/report", "volunteer", lambda me, b, c: people.report_check(me, c, b.get("outcome"))),
+    ("POST", r"/checks/([\w-]+)/hand-back", "volunteer", lambda me, b, c: people.hand_back(me, c)),
+
+    ("GET", r"/hub", "hub", lambda me, b: views.hub_view(me["scope"])),
+    ("POST", r"/hub/take-in", "hub", lambda me, b: store.take_in(me["scope"], me["user"], b.get("item"), b.get("qty"), b.get("used"))),
+    ("POST", r"/hub/washed", "hub", lambda me, b: store.washed(me["scope"], me["user"], b.get("item"), b.get("clean"), b.get("worn"))),
+    ("POST", r"/hub/received/([\w-]+)", "hub", lambda me, b, r: store.receive_transfer(me["scope"], me["user"], r, b.get("items"))),
+    ("POST", r"/runs/([\w-]+)/handover", "hub", lambda me, b, r: store.handover(me["scope"], me["user"], r, b.get("qty"))),
+    ("POST", r"/runs/([\w-]+)/return", "hub", lambda me, b, r: store.take_return(
+        me["scope"], me["user"], r, b.get("unused"), b.get("used"))),
+
+    ("GET", r"/safety", "safety", lambda me, b: views.safety_view(me["scope"])),
+    ("POST", r"/checks/([\w-]+)/card", "safety", lambda me, b, c: people.check_card(me, c)),
+    ("POST", r"/checks/([\w-]+)/ask", "safety", lambda me, b, c: people.ask_volunteers(me, c, b.get("in_danger"))),
+    ("POST", r"/checks/([\w-]+)/brief", "safety", lambda me, b, c: people.brief(me, c, b.get("id_seen"))),
+    ("POST", r"/checks/([\w-]+)/close", "safety", lambda me, b, c: people.close_check(me, c, b.get("outcome"), b.get("police_told"))),
+
+    ("GET", r"/shelter", "shelter", lambda me, b: views.shelter_view(me)),
+    ("POST", r"/shelter/tonight", "shelter", lambda me, b: people.tonight(me["scope"], b)),
+    ("POST", r"/runs/([\w-]+)/received", "shelter", lambda me, b, r: store.confirm_receipt(me["scope"], me["user"], r, b.get("received"))),
+    ("POST", r"/people", "shelter", lambda me, b: people.add_card(me, b)),
+    ("POST", r"/people/check-in", "shelter", lambda me, b: people.check_in(me, b.get("card"))),
+    ("POST", r"/people/(\w+)/open", "shelter", lambda me, b, p: people.open_card(me, p)),
+    ("POST", r"/people/(\w+)/edit", "shelter", lambda me, b, p: people.edit_card(me, p, b)),
+    ("POST", r"/people/(\w+)/remove", "shelter", lambda me, b, p: people.remove_card(me, p)),
+    ("POST", r"/people/(\w+)/(seen|left)", "shelter", lambda me, b, p, what: people.mark(me, p, what)),
+    ("POST", r"/people/(\w+)/check", "shelter", lambda me, b, p: people.start_check(me, p, b.get("reason"))),
+
+    ("POST", r"/beds", ("shelter", "volunteer"), lambda me, b: people.find_beds(me, b)),
+    ("POST", r"/moves", ("shelter", "volunteer"), lambda me, b: people.request_move(me, b)),
+    ("POST", r"/moves/([\w-]+)/cancel", ("shelter", "volunteer"), lambda me, b, m: people.cancel_move(me, m)),
+    ("POST", r"/moves/([\w-]+)/answer", "shelter", lambda me, b, m: people.answer_move(me, m, b.get("yes") is True)),
+    ("POST", r"/moves/([\w-]+)/arrived", "shelter", lambda me, b, m: people.arrived(me, m, b)),
+]
+
+
+def reply(status, body):
+    return {"statusCode": status, "body": json.dumps(body),
+            "headers": {"content-type": "application/json", "cache-control": "no-store"}}
+
+
+def handler(event, context=None):
+    if event.get("task") == "expire-claims":           # the once-a-minute timer
+        expired = store.expire_old_claims()
+        people.follow_up_moves()
+        return {"expired": expired}
+    try:
+        method = event["requestContext"]["http"]["method"]
+        path = event["rawPath"].rstrip("/") or "/"
+        for verb, pattern, role, action in ROUTES:
+            found = re.fullmatch(pattern, path)
+            if verb != method or not found:
+                continue
+            me = None
+            if role:
+                me = who(event)
+                allowed = role if isinstance(role, tuple) else (role,)
+                if me["role"] not in allowed:
+                    raise Problem(f"Only a {' or '.join(allowed)} account can do that.", 403)
+            raw = event.get("body") or "{}"
+            if event.get("isBase64Encoded"):
+                raw = base64.b64decode(raw)
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                raise Problem("That request was not readable.")
+            if not isinstance(body, dict):
+                raise Problem("That request was not readable.")
+            return reply(200, action(me, body, *found.groups()))
+        raise Problem("Not found.", 404)
+    except Problem as p:
+        return reply(p.status, {"error": p.message, **p.extra})
+    except Exception as e:                             # details go to the log, not to the browser
+        print(json.dumps({"level": "error", "type": type(e).__name__, "message": str(e)}))
+        return reply(500, {"error": "Something broke on our side. Try again."})
