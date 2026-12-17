@@ -16,7 +16,7 @@ def small(net):
     """What both phones show first: a small place that one trip covers."""
     import views
     me = {"user": "asha"}
-    return next(o for o in sorted(views.volunteer_view(me)["offers"], key=lambda o: -o["urgency"]) if o["need"] <= 10 and o["hub_id"] == HUB)
+    return next(o for o in sorted(views.volunteer_view(me)["offers"], key=lambda o: -o["urgency"]) if o["total"] == o["need"] <= 10 and o["hub_id"] == HUB)
 
 
 def claim(net, who="asha", drop=SHELTER, limit=10, run=None, vehicle="bike"):
@@ -244,3 +244,10 @@ def test_random_night_always_balances(net):
 def test_every_size_up_is_bigger():
     order = list(ITEMS)[1:]
     assert all(order.index(b) == order.index(a) + 1 for a, b in ONE_UP.items())
+
+
+def test_a_second_bike_can_help_a_medium_place(net):
+    o = next(o for o in net.offers_now()[0] if 15 <= o["total"] and o["need"] <= 40)
+    a, b = claim(net, drop=o["drop_id"]), claim(net, "ravi", drop=o["drop_id"])
+    assert a["total"] == 10 and b["total"] >= 5
+    books_balance(net)

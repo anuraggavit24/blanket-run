@@ -19,7 +19,12 @@ function chart(title, rows, note) {                          // label, value: pl
 }
 function crowd(p) {
   if (!p.cards) return "";
-  return h`<section class="block"><h2>Who is being sheltered</h2><p><b>${num2(p.here + p.here_children)}</b> people with cards are in shelters tonight, ${num2(p.here_children)} of them children. <b>${num2(p.cards + p.children)}</b> have been helped in the past year.</p>
+  const part = (x, all) => `${Math.round(100 * x / all)}%`, tonight = p.here + p.here_children, year = p.cards + p.children;
+  return h`<section class="block"><h2>Who is being sheltered</h2><p class="small soft">A simulation. These people are made up, so nothing here is a claim about who has been helped.</p>
+    <div class="scroll"><table class="groups"><tr><th></th><th class="n">People</th><th class="n">Children</th><th class="n">Men, of the adults</th></tr>
+      <tr><td>In a shelter tonight, with a card</td><td class="n">${num2(tonight)}</td><td class="n">${num2(p.here_children)} (${part(p.here_children, tonight)})</td><td class="n">${part(p.men, p.here)}</td></tr>
+      <tr><td>Anyone with a card in the past year</td><td class="n">${num2(year)}</td><td class="n">${num2(p.children)} (${part(p.children, year)})</td><td class="n">${part(p.year_men, p.cards)}</td></tr></table></div>
+    <p class="small soft">Tonight has fewer women and children because most shelter beds are for men only. The charts below are for tonight, apart from moves.</p>
     <p>${n(p.families, "family", "families")} with two or more adults here. ${p.families_apart ? h`<b>${p.families_apart}</b> of them are split between shelters tonight.` : ""}</p>
     <div class="charts">${chart("Adults, by age", [["18 to 24", p.ages[0]], ["25 to 34", p.ages[1]], ["35 to 44", p.ages[2]], ["45 to 59", p.ages[3]], ["60 and over", p.ages[4]]], `${num2(p.men)} men, ${num2(p.women)} women`)}
       ${chart("Children, by age", [["Under 5", p.child_ages[0]], ["5 to 12", p.child_ages[1]], ["13 to 17", p.child_ages[2]]], `With ${n(p.with_children, "parent")}`)}

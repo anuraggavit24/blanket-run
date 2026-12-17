@@ -45,6 +45,48 @@ def demo_login(body):
     return {"token": r["AuthenticationResult"]["IdToken"]}
 
 
+# What each field must look like. Checked once here, so nothing further in meets a surprise.
+SHAPES = {str: """id run_id drop_id hub_id item vehicle near type place condition shelter why outcome reason card to name stays size looks usual_spot
+                  contact_name contact_phone family_with user""",
+          int: "change children adults seniors covered men women free_beds years leave_by clean worn c02 c37 c813 as am al",
+          bool: """agreed in_danger id_seen police_told yes same near_hospital new_tonight contact_safe dont_look
+                   toilet female_guard lockers parking womens_room"""}
+SHAPES = {field: (kind,) for kind, fields in SHAPES.items() for field in fields.split()}
+SHAPES.update(qty=(int, list), used=(bool, list), given=(list,), lost=(list,), unused=(list,), received=(list,), child_ages=(list,),
+              lines=(list,), needs=(list,), people=(list,), items=(dict,))
+INSIDE = {"lines": dict, "needs": str, "people": str}                    # every other list holds whole numbers
+
+
+def right(value, kind):
+    if kind is int:
+        return isinstance(value, int) and not isinstance(value, bool) and abs(value) < 10 ** 11
+    return isinstance(value, kind) and (kind is not str or len(value) <= 300)
+
+
+def read(event):
+    """The request as a tidy dict: known fields only, each the right kind, or a clear message."""
+    try:
+        raw = event.get("body") or "{}"
+        body = json.loads(base64.b64decode(raw) if event.get("isBase64Encoded") else raw)
+    except (ValueError, RecursionError):
+        body = None
+    if not isinstance(body, dict):
+        raise Problem("That request was not readable.")
+    out = {}
+    for field, value in body.items():
+        if field not in SHAPES or value is None:
+            continue
+        good = any(right(value, kind) for kind in SHAPES[field])
+        if good and isinstance(value, list):
+            good = len(value) <= 100 and all(right(x, INSIDE.get(field, int)) for x in value)
+        if good and field == "lines":
+            good = all(right(x.get("item"), str) and right(x.get("want"), str) and right(x.get("qty"), int) for x in value)
+        if not good:
+            raise Problem(f"Check this and try again: {field.replace('_', ' ')}.")
+        out[field] = value
+    return out
+
+
 def only(row, *keys):
     """Send back just these fields. A whole run would give away a private place too early."""
     return {k: row[k] for k in keys}
@@ -69,7 +111,8 @@ ROUTES = [
     ("POST", r"/runs/([\w-]+)/cancel", "volunteer", lambda me, b, r: only(store.release(r, me["user"], "CANCELLED", me["user"]), "status")),
     ("POST", r"/runs/([\w-]+)/deliver", "volunteer", lambda me, b, r: only(store.deliver(me["user"], r, b), "to_return")),
     ("POST", r"/spots", "volunteer", lambda me, b: store.report_spot(me["user"], b)),
-    ("POST", r"/beds/feedback", "volunteer", lambda me, b: people.bed_feedback(b)),
+    ("POST", r"/beds/said-no", "volunteer", lambda me, b: people.said_no(me, b.get("shelter"), b.get("why"))),
+    ("POST", r"/moves/([\w-]+)/turned-away", "volunteer", lambda me, b, m: people.turned_away(me, m)),
     ("POST", r"/checks/([\w-]+)/accept", "volunteer", lambda me, b, c: people.accept_check(me, c)),
     ("POST", r"/checks/([\w-]+)/report", "volunteer", lambda me, b, c: people.report_check(me, c, b.get("outcome"))),
     ("POST", r"/checks/([\w-]+)/hand-back", "volunteer", lambda me, b, c: people.hand_back(me, c)),
@@ -127,16 +170,9 @@ def handler(event, context=None):
                 allowed = role if isinstance(role, tuple) else (role,)
                 if me["role"] not in allowed:
                     raise Problem(f"Only a {' or '.join(allowed)} account can do that.", 403)
-            raw = event.get("body") or "{}"
-            if event.get("isBase64Encoded"):
-                raw = base64.b64decode(raw)
-            try:
-                body = json.loads(raw)
-            except ValueError:
-                raise Problem("That request was not readable.")
-            if not isinstance(body, dict):
-                raise Problem("That request was not readable.")
-            return reply(200, action(me, body, *found.groups()))
+            if any(len(part) > 64 for part in found.groups()):
+                raise Problem("Not found.", 404)
+            return reply(200, action(me, read(event), *found.groups()))
         raise Problem("Not found.", 404)
     except Problem as p:
         return reply(p.status, {"error": p.message, **p.extra})

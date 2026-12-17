@@ -29,14 +29,14 @@ export function volunteer() {
 
 function runs() {
   const { data, ui } = state, here = data.offers.filter(o => ui.zone === "all" || o.hub_id === ui.zone);
-  const small = ui.vehicle === "tempo" ? [] : here.filter(o => o.total >= Math.min(3, o.need) && o.need <= Math.min(data.one_at_a_time, data.vehicles[ui.vehicle])).sort((a, b) => b.urgency - a.urgency || b.need - a.need || (a.drop_id < b.drop_id ? -1 : 1)).slice(0, 5);
+  const small = ui.vehicle === "tempo" ? [] : here.filter(o => o.total === o.need && o.need <= data.vehicles[ui.vehicle]).sort((a, b) => b.urgency - a.urgency || b.need - a.need || (a.drop_id < b.drop_id ? -1 : 1)).slice(0, 5);
   const big = here.filter(o => !small.includes(o)).slice(0, 8);
   return h`<h1>Where you are needed</h1>
     ${ui.next && h`<div class="next"><div><h3>${ui.next.message}</h3><p class="soft">Nothing was taken from stock for you.</p></div>${ui.next.offer ? h`<p>Next best: <b>${ui.next.offer.name}</b>. ${ui.next.offer.reason}.</p>
       <button data-do="claim-next">Claim ${sum(load(ui.next.offer.lines, data.vehicles[ui.vehicle]), x => x.qty)} items for ${ui.next.offer.name}</button>` : ""}<button class="quiet" data-do="next-off">See all runs</button></div>`}
     <div class="row wide"><label>Collect from<select data-change="zone"><option value="all">Any hub</option>${options(data.hubs.map(x => [x.hub_id, x.name]), ui.zone)}</select></label>
       <label>Travelling by<select data-change="vehicle">${options(Object.entries(VEHICLE), ui.vehicle)}</select></label></div>
-    ${small.length ? h`<section><h2>Small places</h2><p class="small">One volunteer at a time, so nobody makes a wasted trip.</p><ul class="stack">${small.map((o, i) => offerCard(o, i === 0))}</ul></section>` : ""}
+    ${small.length ? h`<section><h2>Small places</h2><p class="small">One trip brings everything these places need, so the first to claim gets it.</p><ul class="stack">${small.map((o, i) => offerCard(o, i === 0))}</ul></section>` : ""}
     ${big.length ? h`<section><h2>Biggest need</h2><p class="small">Several volunteers can help here.</p><ul class="stack">${big.map((o, i) => offerCard(o, !small.length && i === 0))}</ul></section>` : ""}
     ${here.length ? "" : h`<p>No runs from this hub right now. Try any hub, or check back when more stock arrives.</p>`}
     <button class="quiet wide" data-do="spot-on">Add a place you found</button>`;
@@ -70,7 +70,7 @@ function bed() {
   const { data, ui } = state;
   return h`<h1>Find a bed for someone</h1>${data.moves.length ? h`<ul class="stack">${data.moves.map(m => h`<li class="offer"><h3>${n(m.size, "person", "people")} to ${m.to_name}</h3><p>${MOVE[m.status]}</p>${m.place && h`<p class="place">${m.place}</p>`}
       ${["REQUESTED", "ACCEPTED"].includes(m.status) ? h`<button class="quiet" data-do="move-cancel" data-id="${m.move_id}">Cancel</button>` : ""}
-      ${["ACCEPTED", "DECLINED", "NO_SHOW"].includes(m.status) ? h`<button class="quiet" data-do="turned-away" data-id="${m.to_id}">We were told there was no bed</button>` : ""}</li>`)}</ul>` : ""}
+      ${["ACCEPTED", "NO_SHOW"].includes(m.status) && !m.turned_away ? h`<button class="quiet" data-do="turned-away" data-id="${m.move_id}">We were told there was no bed</button>` : ""}</li>`)}</ul>` : ""}
     <section class="offer"><form data-form="beds"><label>Where they are now<select name="near">${options(data.areas.map(a => [a.drop_id, a.name]), ui.party?.near)}</select></label>${partyFields(ui.party)}
       ${tick("near_hospital", "Must stay near here, for a hospital", ui.party?.near_hospital)}${tick("agreed", "I asked, and they would like a bed", ui.party?.agreed, "required")}<button class="main">Find a bed</button></form></section>
     ${bedList()}${ui.beds?.beds.length ? h`<section class="offer"><h3>They said no to a shelter?</h3><p class="small">That is their choice. The reason helps shelters improve.</p><form data-form="said-no"><label>Shelter<select name="shelter">${options(ui.beds.beds.map(b => [b.drop_id, b.name]))}</select></label><label>Why<select name="why">${options(Object.entries(SAID_NO))}</select></label><button class="quiet">Save the reason</button></form></section>` : ""}`;

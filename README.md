@@ -12,20 +12,26 @@ Built for Winter Hacks (WeMakeDevs x AWS Builder Center).
 
 No one in the demo is real. Names are drawn at random. `scripts/population.py` sets the crowd to match what is known about Delhi:
 
-| | Demo | Where the target comes from |
+| | In the demo | What it is matched to |
 |---|---|---|
-| In a shelter tonight | 6,700 people in 197 shelters | Shelter board report, 16 December 2026 |
-| Kinds of shelter | 17 for women, 19 for families | Delhi government, winter 2025-26 |
-| Adults who are men | about 8 in 10 | IHRN survey, 2010 |
-| Aged 19 to 36 | just over half of adults | IGSSS, 2010 |
-| Under 18 | 1 in 5 | IHRN survey, 2010 |
-| Families | about 5 people, nearly half of them children | Study of 48 sheltered families, 2018 |
+| **Tonight** | | |
+| In shelters | 6,733 people in 197 shelters | 6,700 in the [shelter board's report](https://www.delhishelterboard.in/occupancy-report/) for 16 December 2026 |
+| Kinds of shelter | 17 for women, 19 for families, most of the rest for men | [Delhi government, winter 2025-26](https://www.tribuneindia.com/news/delhi/govt-sets-up-250-winter-shelters-for-homeless) |
+| Children, among people with cards | 8% | Follows from the kinds of shelter |
+| Men, among adults with cards | 90% | Follows from the kinds of shelter |
+| **The past year** (everyone with a card, 45,000 people) | | |
+| Children | 20% | 20.2% of homeless people, [IHRN survey, 2010](http://www.ihrn.org.in/files/editor/Delhi%20Homeless%20Shelter%20Plan_A%20Survey%20of%20the%20Homeless%20in%20Delhi.pdf) |
+| Men, among adults | 82% | About 80% male, same survey |
+| Aged 19 to 36, among adults | 54% | More than half, [IGSSS study quoted by Mander and Jacob, 2010](https://hlrn.org.in/documents/Homeless_Deaths_Streets.pdf) |
+| Family size | 4.7 people, 54% children | 5.4 people, 48% children, [48 families in one Delhi shelter, 2018](https://www.researchgate.net/publication/324844507_Sociodemographic_and_Economic_Characteristics_of_a_Homeless_Community_in_Delhi_India) |
+
+Tonight has fewer women and children than the year because most shelter beds in Delhi are for men only. About 1 person in 8 in a shelter has no card, so the admin page shows 5,980 people with cards tonight, not 6,733.
 
 **Our own guesses:** 45,000 people passing through in a year, how long they stay, how often they move, and how many need medicine or a doctor.
 
 ## What makes it work
 
-- **Two volunteers can never get the same blankets, and two groups can never be promised the same bed.** A small place gets one volunteer at a time. At a big one, a second volunteer is given what is left. Each change reads, checks and writes in one DynamoDB transaction. If anything changed first, it is redone from fresh data.
+- **Two volunteers can never get the same blankets, and two groups can never be promised the same bed.** If one trip covers everything a place needs, the first to claim gets it. Otherwise the next volunteer is offered what is still needed. Each change reads, checks and writes in one DynamoDB transaction. If anything changed first, it is redone from fresh data.
 - **Need decides the share, not who gets nothing.** People without a blanket x age weight x how cold the place is. A place that one bike can finish is finished in one trip, up to a quarter of the hub's stock. See `backend/allocator.py`.
 - **Nothing used goes out unwashed.** Used items wait in washing and cannot be offered until the hub marks them clean.
 - **Women are offered women-only shelters first,** then family shelters if they have children or a partner, then mixed shelters with a separate women's room, most women there first. Never a men's shelter.
@@ -94,7 +100,7 @@ You do everything in the browser. Nothing to install, and no access keys to leak
 
 7. The last line prints your live site address. Open it on your phone.
 
-After a change: push to GitHub, then in CloudShell `cd ~/blanket-run && git pull && bash deploy.sh`.
+After a change: push to GitHub, then in CloudShell `cd ~/blanket-run && git pull && bash deploy.sh`. Demo mode and the alert email stay as they were. If the demo data is from an older version, it is replaced for you.
 
 Start the demo data again: `python3 scripts/seed.py --reset`
 
@@ -116,15 +122,15 @@ Then delete the `blanket-run` app in the Amplify console.
 
 ## A demo to record
 
-1. **Admin:** the map. Ajmeri Gate is nearly empty, others are well stocked. Approve a tempo.
-2. **Two phones, Asha and Ravi:** both open the list, then tap Claim on the top run together. Only one gets it.
+1. **Admin:** the map opens on Azadpur, the emptiest hub. Approve a tempo. Say out loud that the 45,000 people are simulated.
+2. **Two phones, Asha and Ravi:** both stay on Bike, then tap Claim on the top run under "Small places" together. Only one gets it. (By tempo the top run is big enough for both.)
 3. **Full shelter:** tick Kanta, find a bed. Women-only shelters come first. Tick Geeta, and her husband is ticked too, so they are offered family shelters.
 4. **Shelter with beds:** say yes, then save the arrival **without** ticking her.
 5. **Safety person:** the check is already there. Open the card, see that the admin only ever sees a card number.
 
 ## Before real use
 
-- Deploy with `DEMO=off bash deploy.sh`. While demo mode is on, anyone with the link can open every portal. Turning it off also turns on backups and delete protection.
+- Deploy with `DEMO=off bash deploy.sh`. While demo mode is on, anyone with the link can open every portal. Turning it off also turns on backups and delete protection, and later deploys keep it off. Start real use in a fresh project, because made-up people already loaded are not removed.
 - Add a normal sign-in page. Only the one-click demo accounts exist today.
 - Never enter a real person until a lawyer has checked it against India's data protection law, and shelters, NGOs and people who have been homeless have agreed how it is used.
 - The weights, time limits and the order women's shelters are offered are our judgement. Agree them with people who run shelters.

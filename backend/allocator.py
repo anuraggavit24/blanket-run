@@ -24,7 +24,6 @@ CLOTHES_WEIGHT = 0.5         # when ranking runs, a person without a blanket cou
 MIN_SHARE = 0.25             # of what an even, per-person split would give
 TEMPO = 300                  # most items in one hub-to-hub trip
 MIN_TRIP = 40                # not worth sending a tempo for fewer
-ONE_AT_A_TIME = 40           # a place needing no more than a car load gets one volunteer at a time
 FINISH = 10                  # a place needing this little (one bike load) is finished in one trip
 FINISH_SHARE = 0.25          # but small places together never take more than this much of a hub
 KEEP_BACK = 0.1              # a hub never gives away its last 10%
@@ -37,11 +36,6 @@ def people_in(d):
 def open_need(d):
     """What a place still needs after counting what is already on its way."""
     return {i: max(0, d["need"].get(i, 0) - d["incoming"].get(i, 0)) for i in ITEMS}
-
-
-def someone_going(d):
-    """A small place with a run already on its way. A second trip there would be wasted."""
-    return sum(d["incoming"].values()) > 0 and sum(d["need"].values()) <= ONE_AT_A_TIME
 
 
 def weight(d):
@@ -109,8 +103,7 @@ def build_plan(hubs, drops):
     left, unmet, offers = {}, {d["drop_id"]: open_need(d) for d in drops}, []
     by_hub = {h["hub_id"]: [] for h in hubs}
     for d in drops:
-        if not someone_going(d):
-            by_hub[d["hub_id"]].append(d)
+        by_hub[d["hub_id"]].append(d)
     for hub in hubs:
         mine, stock = by_hub[hub["hub_id"]], {i: hub["stock"].get(i, 0) for i in ITEMS}
         weights = {d["drop_id"]: weight(d) for d in mine}

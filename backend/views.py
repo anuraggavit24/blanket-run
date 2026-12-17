@@ -92,7 +92,7 @@ def volunteer_view(me):
                             if d["type"] in ("street", "transit") and not d["drop_id"].startswith("spot-")), key=lambda a: a["name"]),
            # A women-only shelter's name is shown only after it has said yes.
            "moves": [{"move_id": m["move_id"], "status": m["status"], "size": people._size(m), "arrive_by": m["arrive_by"], "hold_until": m["hold_until"],
-                      "to_id": m["to_id"], "to_name": "Women-only shelter" if m["to_women_only"] and m["status"] != "ACCEPTED" else m["to_name"],
+                      "turned_away": bool(m.get("turned_away")), "to_name": "Women-only shelter" if m["to_women_only"] and m["status"] != "ACCEPTED" else m["to_name"],
                       "place": (get("PRIVATE", m["to_id"]) or {}).get("place", "") if m["status"] == "ACCEPTED" else ""}
                      for m in moves if m["by"] == me["user"] and (m["status"] in ("REQUESTED", "ACCEPTED") or m["at"] > now() - 6 * 3600)],
            # Nothing here says who a check is about.
@@ -106,18 +106,17 @@ def volunteer_view(me):
         out["run"] = {**run, "drop_name": run["shown_as"] if wait else run["drop_name"],
                       "place": "The hub gives you the address when you collect" if wait else place.get("place", ""),
                       "people": {k: drop[k] for k in ("children", "adults", "seniors", "covered")}, "condition": drop["condition"]}
-    else:                                              # per hub: the biggest needs, and the most urgent small places
+    else:                                              # per hub: the biggest needs, and the most urgent places one trip can finish
         chosen = {}
         for small, order in ((False, offers), (True, sorted(offers, key=lambda o: (-o["urgency"], -o["score"], o["drop_id"])))):
             seen = {}
             for o in order:
-                if small and (o["need"] > allocator.ONE_AT_A_TIME or o["total"] < min(3, o["need"])):
+                if small and (o["total"] < o["need"] or o["need"] > store.VEHICLES["car"]):
                     continue
                 store.add(seen, o["hub_id"], 1)
                 if seen[o["hub_id"]] <= 5:
                     chosen[o["drop_id"]] = o
         out["offers"] = [store.public_offer(o, drops, hubs) for o in offers if o["drop_id"] in chosen]
-        out["one_at_a_time"] = allocator.ONE_AT_A_TIME
     return out
 
 

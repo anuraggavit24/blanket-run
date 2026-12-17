@@ -150,7 +150,7 @@ def request_move(me, body):
 
 
 def moves():
-    return [m for m in scan("MOVES") if m["kind"] == "move"]
+    return [m for m in scan("MOVES") if m.get("kind", "move") == "move"]
 
 
 def a_move(move_id):
@@ -303,21 +303,39 @@ def tonight(scope, body):
     return atomic(build)
 
 
-def bed_feedback(body):
-    """A volunteer saw someone turned away, or heard why they would rather not go."""
-    kind = body.get("kind")
-    if kind not in ("turned_away", "said_no") or (kind == "said_no" and body.get("why") not in SAID_NO):
-        raise Problem("Say what happened.")
+def turned_away(me, move_id):
+    """The shelter said yes, then had no bed. Only the volunteer it said yes to can report that, once."""
+    def build():
+        m = a_move(move_id)
+        if m["by"] != me["user"]:
+            raise Problem("That is not your request.", 403)
+        if not m["arrive_by"] or m["status"] not in ("ACCEPTED", "NO_SHOW"):
+            raise Problem("You can report this only after a shelter has said yes.", 409)
+        if m.get("turned_away"):
+            raise Problem("You have already reported this.", 409)
+        d = must("DROPS", m["to_id"], "shelter")
+        m["turned_away"] = True
+        d.update(turned_away=d["turned_away"] + 1, beds_at=0)       # stop offering this count as fact
+        return [save("DROPS", d), save("MOVES", m)], {"ok": True}
+    return atomic(build)
+
+
+def said_no(me, shelter_id, why):
+    """Why someone would rather not go to a shelter. Once a day for each shelter, so nobody can pile on."""
+    if why not in SAID_NO:
+        raise Problem("Choose the reason.")
 
     def build():
-        d = must("DROPS", body.get("shelter"), "shelter")
+        d = must("DROPS", shelter_id, "shelter")
         if d["type"] != "shelter":
             raise Problem("Choose a shelter.")
-        if kind == "turned_away":                                # stop offering this count as fact
-            d.update(turned_away=d["turned_away"] + 1, beds_at=0)
-        else:
-            store.add(d["said_no"], body["why"], 1)
-        return [save("DROPS", d)], {"ok": True}
+        key = f"SAID#{me['user']}#{shelter_id}"
+        last = get("MOVES", key)
+        if last and last["at"] > now() - DAY:
+            raise Problem("You have already told us about this shelter today.", 409)
+        store.add(d["said_no"], why, 1)
+        note = {**(last or {"move_id": key, "kind": "note"}), "at": now()}
+        return [save("DROPS", d), save("MOVES", note) if last else create("MOVES", note)], {"ok": True}
     return atomic(build)
 
 
@@ -695,12 +713,13 @@ FEWEST = 10                                                       # smaller grou
 
 
 def summarise(cards, at):
-    s = {"cards": 0, "children": 0, "here": 0, "here_children": 0, "men": 0, "women": 0, "with_children": 0, "new_week": 0, "moved_month": 0,
+    s = {"cards": 0, "children": 0, "here": 0, "here_children": 0, "men": 0, "women": 0, "year_men": 0, "with_children": 0, "new_week": 0, "moved_month": 0,
          "ages": [0] * len(AGES), "child_ages": [0, 0, 0], "stays": [0] * len(STAYS)}
     families, flows, areas = {}, {}, {}
     for p in cards:
         s["cards"] += 1
         s["children"] += p["children"]
+        s["year_men"] += p["stays"] == "men"
         s["new_week"] += p["visits"][0] > at - 7 * DAY if p["visits"] else 0
         past = p["history"]
         if len(past) > 1 and past[-1]["from"] > at - 30 * DAY and past[-2]["area"] != past[-1]["area"]:

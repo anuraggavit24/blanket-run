@@ -146,7 +146,7 @@ const FORMS = {
       men: v.men + (me.role === "shelter" ? chosen.length - women : 0), women: v.women + women, children: v.children + sum(chosen, p => p.children) });
     setTimeout(() => $("#beds")?.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion:reduce)").matches ? "auto" : "smooth" }), 60);
   },
-  "said-no": said("Reason saved", v => post("/beds/feedback", { kind: "said_no", shelter: v.shelter, why: v.why })),
+  "said-no": said("Reason saved", v => post("/beds/said-no", v)),
   arrived: async (v, f) => { const r = await post(`/moves/${f.dataset.id}/arrived`, { ...v, people: ticked(v, "p:") }); return r.missing ? `Saved. A safety check has started for ${n(r.missing, "person", "people")}.` : "Arrivals saved"; },
   "check-in": async v => { const r = await post("/people/check-in", v); return `${r.name || "They"} checked in`; },
   card: async (v, f) => {
@@ -183,7 +183,7 @@ const CLICKS = {
   answer: b => act(b, async () => { await post(`/moves/${b.dataset.id}/answer`, { yes: !!b.dataset.yes }); return b.dataset.yes ? "Told them yes" : "Told them no"; }),
   "ask-beds": b => act(b, async () => { const { ui } = state; await post("/moves", { ...ui.party, to: b.dataset.id }); ui.beds = ui.party = null; window.scrollTo(0, 0); return "Beds held while the shelter answers"; }),
   "move-cancel": tap("Cancelled", b => post(`/moves/${b.dataset.id}/cancel`)),
-  "turned-away": tap("Thank you. That shelter's count is now marked as unsure.", b => post("/beds/feedback", { kind: "turned_away", shelter: b.dataset.id })),
+  "turned-away": tap("Thank you. That shelter's count is now marked as unsure.", b => post(`/moves/${b.dataset.id}/turned-away`)),
   person: b => act(b, async () => { await post(`/people/${b.dataset.id}/${b.dataset.what}`); return b.dataset.what === "seen" ? "Marked as seen" : "Marked as left"; }),
   "start-check": b => act(b, async () => { await post(`/people/${b.dataset.id}/check`, { reason: b.dataset.why }); Object.assign(state.ui, { card: null, tab: "tonight" }); return "A safety check has started"; }),
   "card-new": () => { state.ui.card = {}; top(); },

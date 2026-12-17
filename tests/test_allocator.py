@@ -48,9 +48,10 @@ def test_what_is_on_the_way_is_not_sent_twice():
     assert a.build_plan([hub(blankets=500)], [d])[0] == []
 
 
-def test_a_small_place_gets_one_volunteer_at_a_time():
-    small, big = dict(drop("A", 10), incoming={"blanket": 2}), dict(drop("B", 100), incoming={"blanket": 2})
-    assert [o["drop_id"] for o in a.build_plan([hub(blankets=500)], [small, big])[0]] == ["B"]
+def test_a_place_is_open_until_what_is_coming_covers_it():
+    part, full = dict(drop("A", 39), incoming={"blanket": 10}), dict(drop("B", 10), incoming={"blanket": 10})
+    got = {o["drop_id"]: o["total"] for o in a.build_plan([hub(blankets=500)], [part, full])[0]}
+    assert got == {"A": 29}
 
 
 def test_moves_only_spare_stock_shared_fairly_from_the_nearest():

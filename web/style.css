@@ -125,6 +125,7 @@ td.n,th.n{text-align:right} details summary{cursor:pointer;font-weight:500;paddi
 .apart{border-left:5px solid var(--madder);padding-left:10px}
 .path{list-style:none;padding:0;margin:0;border-left:5px solid var(--turmeric)} .path li{padding:5px 0 5px 12px}
 .pick{max-height:380px;overflow-y:auto;border-block:1px solid var(--line);margin-top:6px}
+.groups{max-width:760px;margin:10px 0} .groups td:first-child{padding-right:20px}
 .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:24px 36px;margin-top:18px}
 .bars li{display:grid;grid-template-columns:1fr auto;gap:2px 10px;padding:4px 0} .bars i{grid-column:1/-1;grid-row:2;height:10px;background:var(--ink);min-width:2px} .bars li:has(+li){border:0}
 

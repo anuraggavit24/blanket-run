@@ -37,18 +37,44 @@ print("Demo accounts ready.")
 
 db = boto3.resource("dynamodb", region_name=REGION)
 tables = {t: db.Table(out[f"{t.capitalize()}Table"]) for t in ("HUBS", "DROPS", "PRIVATE", "RUNS", "LEDGER", "PEOPLE", "MOVES", "CHECKS", "ACCESS", "META")}
-if "--reset" in sys.argv:
+
+
+def wipe():
     for t in tables.values():
         key = t.key_schema[0]["AttributeName"]
-        page = t.scan(ProjectionExpression=key)
+        page = t.scan(ProjectionExpression="#k", ExpressionAttributeNames={"#k": key})
         while True:
             with t.batch_writer() as w:
                 for row in page["Items"]:
                     w.delete_item(Key=row)
             if "LastEvaluatedKey" not in page:
                 break
-            page = t.scan(ProjectionExpression=key, ExclusiveStartKey=page["LastEvaluatedKey"])
-if tables["HUBS"].scan(Limit=1)["Items"]:
+            page = t.scan(ProjectionExpression="#k", ExpressionAttributeNames={"#k": key}, ExclusiveStartKey=page["LastEvaluatedKey"])
+
+
+def made_by_us():
+    """Only this script writes "opening stock", so real data is never mistaken for an old demo."""
+    page = tables["LEDGER"].scan(ProjectionExpression="actor")
+    while True:
+        if any(r.get("actor") == "opening stock" for r in page["Items"]):
+            return True
+        if "LastEvaluatedKey" not in page:
+            return False
+        page = tables["LEDGER"].scan(ProjectionExpression="actor", ExclusiveStartKey=page["LastEvaluatedKey"])
+
+
+found = bool(tables["HUBS"].scan(Limit=1)["Items"])
+mark = tables["META"].get_item(Key={"meta_id": "demo"}).get("Item") or {}
+if "--reset" in sys.argv:
+    wipe()
+    found = False
+elif found and mark.get("format") != seed_data.FORMAT:
+    if not made_by_us():
+        raise SystemExit("There is data here that this script did not make, so it was left alone.")
+    print("This is demo data from an older version. Replacing it.")
+    wipe()
+    found = False
+if found:
     print("Data already there, left alone. Use --reset to start again.")
 else:
     from concurrent.futures import ThreadPoolExecutor

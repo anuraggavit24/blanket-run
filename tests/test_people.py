@@ -246,7 +246,17 @@ def test_cards(net):
 def test_one_tap_count_and_turned_away(net):
     people.tonight(B, {"same": True})
     assert not people.beds_stale(net.get("DROPS", B))
-    people.bed_feedback({"kind": "turned_away", "shelter": B})
+    spot = next(d["drop_id"] for d in net.scan("DROPS") if d["type"] == "street")
+    m = people.request_move(ASHA, {"near": spot, "to": B, "women": 1, "agreed": True})["move_id"]
+    for me in (ASHA, RAVI):
+        with pytest.raises(Problem):
+            people.turned_away(me, m)                                        # the shelter has not said yes
+    people.answer_move(MARIGOLD, m, True)
+    with pytest.raises(Problem):
+        people.turned_away(RAVI, m)
+    people.turned_away(ASHA, m)
+    with pytest.raises(Problem):
+        people.turned_away(ASHA, m)
     d = net.get("DROPS", B)
     assert people.beds_stale(d) and d["turned_away"] == 1
     assert any("told there was no bed" in f["title"] for f in views.admin_view()["flags"])
@@ -261,8 +271,8 @@ def test_bad_input_is_refused_politely(net):
     for body in ({"people": "x"}, {"people": [1], "agreed": True}, {"people": [["a"]], "agreed": True}, {"agreed": True, "men": 1, "to": 5}):
         assert call("POST", "/moves", LANTERN, body)[0] in (400, 404)
     assert call("POST", "/moves/x1/arrived", LANTERN, {"people": [{}]})[0] in (400, 404)
-    assert call("POST", "/people/check-in", LANTERN, {"card": ["x"]})[0] == 404
-    assert call("POST", "/beds/feedback", ASHA, {"kind": "said_no", "why": ["x"]})[0] == 400
+    assert call("POST", "/people/check-in", LANTERN, {"card": ["x"]})[0] == 400
+    assert call("POST", "/beds/said-no", ASHA, {"shelter": B, "why": ["x"]})[0] == 400
     assert call("POST", "/shelter/tonight", LANTERN, {"children": 1})[0] == 400
 
 
@@ -422,3 +432,37 @@ def test_if_the_email_fails_it_is_tried_again(net):
     assert people.tell_safety(broken) == 0 and net.FAILED
     sent = []
     assert people.tell_safety(lambda s, m: sent.append(s)) == 1
+
+
+def test_a_reason_counts_once_a_day_from_each_volunteer(net):
+    before = net.get("DROPS", B)["said_no"].get("theft", 0)
+    people.said_no(ASHA, B, "theft")
+    with pytest.raises(Problem):
+        people.said_no(ASHA, B, "theft")
+    people.said_no(RAVI, B, "theft")
+    assert net.get("DROPS", B)["said_no"]["theft"] == before + 2
+
+
+def test_every_field_survives_nonsense(net):
+    """Each field in turn gets every kind of wrong value, on every route. Never a crash."""
+    import re
+    ids = {"runs": CHECK, "checks": CHECK, "people": KAMLA, "moves": "old-move-0001"}
+    scope = {"hub": HUB, "safety": HUB, "shelter": A}
+    junk = ([], {}, [[]], [{}], "x" * 5000, "", -1, 1.5, 10 ** 30, True, {"a": [1]})
+    for verb, pattern, role, _ in app.ROUTES:
+        if verb != "POST" or not role:
+            continue
+        role = role if isinstance(role, str) else role[0]
+        path = pattern.replace("(seen|left)", "seen")
+        path = re.sub(r"\(\[\\w-\]\+\)|\(\\w\+\)", ids.get(path.split("/")[1], "x1"), path)
+        me = dict(user="u", name="u", role=role, scope=scope.get(role, "-"))
+        for value in junk:
+            for extra in ({}, {"item": "blanket", "vehicle": "bike", "run_id": CHECK, "agreed": True}):
+                assert call("POST", path, me, {**dict.fromkeys(app.SHAPES, value), **extra})[0] < 500, (path, value)
+        for field in app.SHAPES:
+            assert call("POST", path, me, {"item": "blanket", "vehicle": "bike", "agreed": True, field: {"a": 1}})[0] < 500, (path, field)
+
+
+def test_year_and_tonight_are_kept_apart(net):
+    s = net.get("META", "people")
+    assert s["men"] + s["women"] == s["here"] and s["year_men"] <= s["cards"] and s["here_children"] <= s["children"]

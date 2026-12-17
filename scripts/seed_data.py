@@ -17,6 +17,7 @@ from population import DAY, HOUR, People
 
 PEOPLE = int(os.environ.get("DEMO_PEOPLE", "45000"))     # adults with cards and their children, over the past year
 TONIGHT = 6700 / 45000                                   # the share of them in a shelter tonight
+FORMAT = 4                                               # raise this when rows change shape, so old demo data is replaced
 BEDS, SHELTERS = 11000, 197
 #        id               name              lat      lng      how full  east of the Yamuna
 HUBS = [("narela", "Narela", 28.848, 77.100, .84, False), ("azadpur", "Azadpur", 28.715, 77.172, .17, False),
@@ -227,7 +228,7 @@ def rows(size=PEOPLE):
     checks.append(dict(check_id=RAJU_CHECK, person_id="M9RK6B3T", reason="no_show", status="ASKED", hub_id="kashmere-gate", shelter_id="place-001", shelter_name="Lantern House",
                        opened_at=now - 5 * HOUR, opened_by="system", asked_at=now - HOUR, volunteer="", volunteer_name="", outcome="", told=False, version=1))
     return {"HUBS": hubs, "DROPS": drops, "PRIVATE": private, "LEDGER": ledger, "PEOPLE": folk.rows, "MOVES": moves, "CHECKS": checks,
-            "META": [summarise(folk.rows, now)]}
+            "META": [summarise(folk.rows, now), {"meta_id": "demo", "format": FORMAT}]}
 
 
 RAJU_CHECK = "11111111-0000-4000-8000-000000000001"
