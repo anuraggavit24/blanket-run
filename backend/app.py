@@ -45,6 +45,11 @@ def demo_login(body):
     return {"token": r["AuthenticationResult"]["IdToken"]}
 
 
+def only(row, *keys):
+    """Send back just these fields. A whole run would give away a private place too early."""
+    return {k: row[k] for k in keys}
+
+
 # (method, path pattern, role or roles, action). Role None means no sign-in needed.
 ROUTES = [
     ("GET", r"/stats", None, lambda me, b: views.public_view()),
@@ -56,11 +61,13 @@ ROUTES = [
     ("POST", r"/admin/adjust", "admin", lambda me, b: store.adjust(
         me["user"], b.get("hub_id"), b.get("item"), b.get("change"), b.get("why"))),
 
+    ("POST", r"/runs/([\w-]+)/write-off", "admin", lambda me, b, r: only(store.write_off(me["user"], r), "missing")),
+
     ("GET", r"/volunteer", "volunteer", lambda me, b: views.volunteer_view(me)),
-    ("POST", r"/runs", "volunteer", lambda me, b: store.claim(
-        me["user"], me["name"], b.get("run_id"), b.get("drop_id"), b.get("hub_id"), b.get("lines"), b.get("vehicle"))),
-    ("POST", r"/runs/([\w-]+)/cancel", "volunteer", lambda me, b, r: store.release(r, me["user"], "CANCELLED", me["user"])),
-    ("POST", r"/runs/([\w-]+)/deliver", "volunteer", lambda me, b, r: store.deliver(me["user"], r, b)),
+    ("POST", r"/runs", "volunteer", lambda me, b: only(store.claim(
+        me["user"], me["name"], b.get("run_id"), b.get("drop_id"), b.get("hub_id"), b.get("lines"), b.get("vehicle")), "total", "asked")),
+    ("POST", r"/runs/([\w-]+)/cancel", "volunteer", lambda me, b, r: only(store.release(r, me["user"], "CANCELLED", me["user"]), "status")),
+    ("POST", r"/runs/([\w-]+)/deliver", "volunteer", lambda me, b, r: only(store.deliver(me["user"], r, b), "to_return")),
     ("POST", r"/spots", "volunteer", lambda me, b: store.report_spot(me["user"], b)),
     ("POST", r"/beds/feedback", "volunteer", lambda me, b: people.bed_feedback(b)),
     ("POST", r"/checks/([\w-]+)/accept", "volunteer", lambda me, b, c: people.accept_check(me, c)),
@@ -79,6 +86,7 @@ ROUTES = [
     ("POST", r"/checks/([\w-]+)/card", "safety", lambda me, b, c: people.check_card(me, c)),
     ("POST", r"/checks/([\w-]+)/ask", "safety", lambda me, b, c: people.ask_volunteers(me, c, b.get("in_danger"))),
     ("POST", r"/checks/([\w-]+)/brief", "safety", lambda me, b, c: people.brief(me, c, b.get("id_seen"))),
+    ("POST", r"/checks/([\w-]+)/reassign", "safety", lambda me, b, c: people.reassign(me, c)),
     ("POST", r"/checks/([\w-]+)/close", "safety", lambda me, b, c: people.close_check(me, c, b.get("outcome"), b.get("police_told"))),
 
     ("GET", r"/shelter", "shelter", lambda me, b: views.shelter_view(me)),
@@ -106,10 +114,6 @@ def reply(status, body):
 
 
 def handler(event, context=None):
-    if event.get("task") == "expire-claims":           # the once-a-minute timer
-        expired = store.expire_old_claims()
-        people.follow_up_moves()
-        return {"expired": expired}
     try:
         method = event["requestContext"]["http"]["method"]
         path = event["rawPath"].rstrip("/") or "/"

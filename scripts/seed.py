@@ -36,7 +36,7 @@ client("lambda").update_function_configuration(FunctionName=fn, Description=f"Bl
 print("Demo accounts ready.")
 
 db = boto3.resource("dynamodb", region_name=REGION)
-tables = {t: db.Table(out[f"{t.capitalize()}Table"]) for t in ("HUBS", "DROPS", "PRIVATE", "RUNS", "LEDGER", "PEOPLE", "MOVES", "CHECKS", "ACCESS")}
+tables = {t: db.Table(out[f"{t.capitalize()}Table"]) for t in ("HUBS", "DROPS", "PRIVATE", "RUNS", "LEDGER", "PEOPLE", "MOVES", "CHECKS", "ACCESS", "META")}
 if "--reset" in sys.argv:
     for t in tables.values():
         key = t.key_schema[0]["AttributeName"]
@@ -51,9 +51,19 @@ if "--reset" in sys.argv:
 if tables["HUBS"].scan(Limit=1)["Items"]:
     print("Data already there, left alone. Use --reset to start again.")
 else:
+    from concurrent.futures import ThreadPoolExecutor
     from decimal import Decimal
-    for t, rows in seed_data.rows().items():
-        with tables[t].batch_writer() as w:
-            for r in rows:
+
+    def write(job):
+        table, part = job
+        with boto3.session.Session().resource("dynamodb", region_name=REGION).Table(table).batch_writer() as w:
+            for r in part:
                 w.put_item(Item={k: Decimal(str(v)) if isinstance(v, float) else v for k, v in r.items()})
+        print(".", end="", flush=True)
+    made = seed_data.rows()
+    jobs = [(tables[t].name, made[t][i:i + 1000]) for t in sorted(made, key=lambda t: t == "HUBS") for i in range(0, len(made[t]), 1000) if t != "HUBS"]
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(write, jobs))
+    write((tables["HUBS"].name, made["HUBS"]))              # last, so a half-finished load is never mistaken for a full one
+    print()
     print("Simulated network loaded.")

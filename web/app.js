@@ -22,8 +22,8 @@ const PEOPLE = {
   "demo-admin": { role: "admin", name: "Meera", as: "admin", title: "Admin", text: "See every hub on the map, send stock where it is short, and check what does not add up." },
   "demo-hub": { role: "hub", name: "Kashmere Gate", as: "hub", title: "Hub", text: "Hand over runs, take donations, wash what comes back, and see what every other hub has." },
   "demo-asha": { role: "volunteer", name: "Asha", as: "volunteer", title: "Volunteer, Asha", text: "Claim a run, find someone a bed for the night, or help with a safety check." },
-  "demo-ravi": { role: "volunteer", name: "Ravi", as: "volunteer", title: "Volunteer, Ravi", text: "Open on a second phone and claim the same run as Asha. Only one of you gets it." },
-  "demo-shelter": { role: "shelter", name: "Lantern House", as: "shelter", title: "Full shelter", text: "Lantern House has no beds left. Move Kanta to a women-only shelter. Also in Hindi." },
+  "demo-ravi": { role: "volunteer", name: "Ravi", as: "volunteer", title: "Volunteer, Ravi", text: "Open on a second phone. Tap Claim on the top run at the same moment as Asha. Only one of you gets it." },
+  "demo-shelter": { role: "shelter", name: "Lantern House", as: "shelter", title: "Full shelter", text: "Lantern House has no beds left. Move Kanta to a women-only shelter, or Geeta's family together. Also in Hindi." },
   "demo-shelter-2": { role: "shelter", name: "Marigold House", as: "women's shelter", title: "Shelter with beds", text: "Marigold House is for women. Say yes to Lantern House, then record who arrived." },
   "demo-safety": { role: "safety", name: "Farida", as: "safety person", title: "Safety person", text: "The only one at a hub who can open a person's card, and only while a check is open." },
 };
@@ -61,7 +61,7 @@ function draw() {
   const { me, data } = state;
   $("#top").innerHTML = h`<div class="bar"><a class="brand" href="#" data-do="home">Blanket Run</a>${me
     ? h`<span>${me.name}, ${me.as}</span><button data-do="out">Switch role</button>` : ""}</div><div class="weave"></div>
-    <div class="note">Demo. Street counts are from a 2024 survey. Every shelter, person and stock number is invented. Use made-up people only.</div>`.s;
+    <div class="note">Demo. Street counts are from a 2024 survey. Every shelter, person and stock number is made up by a program. Never enter a real person.</div>`.s;
   if (!data) return;
   const text = ({ admin, volunteer, hub, shelter, safety }[me?.role] || landing)().s;
   if (text === lastText) return;
@@ -117,7 +117,7 @@ async function claim(offer) {
   try {
     const r = await api("POST", "/runs", { run_id: ui.runId, drop_id: offer.drop_id, hub_id: offer.hub_id, vehicle: ui.vehicle, lines: load(offer.lines, data.vehicles[ui.vehicle]) });
     ui.next = null; ui.runId = newId(); window.scrollTo(0, 0);
-    return `${n(r.total, "item")} held for you`;
+    return r.total < r.asked ? `${n(r.total, "item")} held for you. Others took the rest while you were looking.` : `${n(r.total, "item")} held for you`;
   } catch (e) {
     if (e.status === 409 && e.data && "next_offer" in e.data) { ui.next = { message: e.message, offer: e.data.next_offer }; window.scrollTo(0, 0); }
     throw e;
@@ -150,7 +150,7 @@ const FORMS = {
   arrived: async (v, f) => { const r = await post(`/moves/${f.dataset.id}/arrived`, { ...v, people: ticked(v, "p:") }); return r.missing ? `Saved. A safety check has started for ${n(r.missing, "person", "people")}.` : "Arrivals saved"; },
   "check-in": async v => { const r = await post("/people/check-in", v); return `${r.name || "They"} checked in`; },
   card: async (v, f) => {
-    const body = { ...v, needs: ticked(v, "n:"), leave_by: v.leave_by ? Math.floor(Date.parse(v.leave_by + "T18:00:00+05:30") / 1000) : 0 };
+    const body = { ...v, needs: ticked(v, "n:"), child_ages: (v.child_ages.match(/\d+/g) || []).map(Number), leave_by: v.leave_by ? Math.floor(Date.parse(v.leave_by + "T18:00:00+05:30") / 1000) : 0 };
     const r = await post(f.dataset.id ? `/people/${f.dataset.id}/edit` : "/people", body);
     state.ui.card = null;
     return f.dataset.id ? "Card saved" : `Card made. Write this number on their card: ${r.person_id}`;
@@ -173,6 +173,8 @@ const CLICKS = {
   approve: tap("Sent. The other hub counts it in.", b => post("/admin/approve", { id: b.dataset.id })),
   claim: b => act(b, () => claim(state.data.offers.find(o => o.drop_id === b.dataset.drop))),
   "claim-next": b => act(b, () => claim(state.ui.next.offer)),
+  "write-off": b => { if (b.dataset.sure) return act(b, async () => { const r = await post(`/runs/${b.dataset.run}/write-off`); return `${n(r.missing, "item")} recorded as missing`; }); b.dataset.sure = 1; b.textContent = "Sure? Press again"; },
+  reassign: tap("Volunteers have been asked again", b => post(`/checks/${b.dataset.id}/reassign`)),
   cancel: tap("Run cancelled", b => post(`/runs/${b.dataset.run}/cancel`)),
   "next-off": () => { state.ui.next = null; draw(); },
   "spot-on": () => { state.ui.spot = true; top(); },
@@ -208,6 +210,11 @@ document.addEventListener("submit", e => {
 });
 main.addEventListener("input", e => {
   const change = e.target.dataset.change;
+  if (change && "live" in e.target.dataset) {                     // a search box keeps its cursor while the list changes
+    state.ui[change] = e.target.value; draw();
+    const box = $(`[data-change="${change}"]`); box.focus(); box.setSelectionRange(box.value.length, box.value.length); return;
+  }
+  if (e.target.dataset.family && e.target.checked) main.querySelectorAll(`[data-family="${e.target.dataset.family}"]`).forEach(x => { x.checked = true; });
   if (change) { state.ui[change] = e.target.value; e.target.blur(); draw(); return; }
   const f = e.target.closest("form"); if (f) f.dataset.dirty = "1";
 });

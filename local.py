@@ -15,7 +15,7 @@ sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "scripts")]
 os.environ.update(AWS_ACCESS_KEY_ID="local", AWS_SECRET_ACCESS_KEY="local", AWS_DEFAULT_REGION="ap-south-1")
 from moto import mock_aws
 mock_aws().start()
-import app, people, seed_data, store                                                     # noqa: E402
+import app, local_db, seed_data, tick                                                     # noqa: E402
 
 USERS = {u: {"cognito:username": u, "name": n, "cognito:groups": f"[{r}]", "custom:scope": s}
          for u, n, r, s in seed_data.USERS}
@@ -48,7 +48,10 @@ class Web(SimpleHTTPRequestHandler):
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(out)))
         self.end_headers()
-        self.wfile.write(out)
+        try:
+            self.wfile.write(out)
+        except ConnectionError:                                                  # the page was closed or reloaded
+            pass
 
     def do_GET(self):
         page = self.path.split("?")[0].strip("/")
@@ -64,18 +67,17 @@ def timer():
     while True:
         threading.Event().wait(30)
         with lock:
-            store.expire_old_claims()
-            people.follow_up_moves()
+            try:
+                tick.handler()
+            except RuntimeError as e:
+                print(e)
 
 
 if __name__ == "__main__":
-    for t, name in store.T.items():
-        store.db().create_table(TableName=name, BillingMode="PAY_PER_REQUEST",
-                                KeySchema=[{"AttributeName": store.KEY[t], "KeyType": "HASH"}],
-                                AttributeDefinitions=[{"AttributeName": store.KEY[t], "AttributeType": "S"}])
-    for t, items in seed_data.rows().items():
-        for i in items:
-            store.db().put_item(TableName=store.T[t], Item=store._pack(i))
+    print("Making up 45,000 people. This takes a few seconds.")
+    local_db.create_tables()
+    local_db.load(local_db.pack(seed_data.rows()))
+    local_db.fast_reads()
     threading.Thread(target=timer, daemon=True).start()
     print("Blanket Run is at http://localhost:8000  (Ctrl+C to stop)")
     ThreadingHTTPServer(("127.0.0.1", 8000), Web).serve_forever()

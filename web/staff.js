@@ -12,6 +12,22 @@ export const SAID_NO = NO;
 
 const emptiest = hubs => hubs.reduce((a, b) => fill(b).full < fill(a).full ? b : a).hub_id;
 
+const num2 = x => x.toLocaleString("en-IN");
+function chart(title, rows, note) {                          // label, value: plain bars, longest is full width
+  const top = Math.max(...rows.map(r => r[1]), 1);
+  return h`<div><h3>${title}</h3><ul class="bars">${rows.map(([t, v]) => h`<li><span>${t}</span><i style="width:${(100 * v / top).toFixed(1)}%"></i><b class="num">${num2(v)}</b></li>`)}</ul>${note && h`<p class="small soft">${note}</p>`}</div>`;
+}
+function crowd(p) {
+  if (!p.cards) return "";
+  return h`<section class="block"><h2>Who is being sheltered</h2><p><b>${num2(p.here + p.here_children)}</b> people with cards are in shelters tonight, ${num2(p.here_children)} of them children. <b>${num2(p.cards + p.children)}</b> have been helped in the past year.</p>
+    <p>${n(p.families, "family", "families")} with two or more adults here. ${p.families_apart ? h`<b>${p.families_apart}</b> of them are split between shelters tonight.` : ""}</p>
+    <div class="charts">${chart("Adults, by age", [["18 to 24", p.ages[0]], ["25 to 34", p.ages[1]], ["35 to 44", p.ages[2]], ["45 to 59", p.ages[3]], ["60 and over", p.ages[4]]], `${num2(p.men)} men, ${num2(p.women)} women`)}
+      ${chart("Children, by age", [["Under 5", p.child_ages[0]], ["5 to 12", p.child_ages[1]], ["13 to 17", p.child_ages[2]]], `With ${n(p.with_children, "parent")}`)}
+      ${chart("How long they have stayed", p.stay_names.map((t, i) => [t, p.stays[i]]))}
+      ${p.flows.length ? chart("Moves between areas, past month", p.flows.slice(0, 6).map(f => [`${f.from} to ${f.to}`, f.people]), `${num2(p.moved_month)} people moved area. Groups under 10 are left out.`) : ""}</div>
+    <p class="small soft">Totals only, worked out once an hour. No one can be looked up from here.</p></section>`;
+}
+
 export function admin() {
   const d = state.data, { ui } = state, now = d.now;
   ui.hub ||= emptiest(d.hubs);
@@ -28,13 +44,14 @@ export function admin() {
   <section class="block"><h2>Places around ${hub.name}</h2>${places ? h`<div class="scroll"><table><tr><th>Place, most urgent first</th><th class="n">People</th><th class="n">No blanket</th><th class="n">On the way</th><th class="n">Need clothes</th><th>Conditions</th><th>Counted</th></tr>
     ${places.slice(0, ui.allPlaces ? 999 : 10).map(p => h`<tr><td>${p.name}</td><td class="n">${p.people}</td><td class="n"><b>${p.blankets}</b></td><td class="n">${p.coming}</td><td class="n">${p.clothes}</td><td>${CONDITIONS[p.condition]}${!p.verified && " (not checked)"}</td><td>${ago(now - p.last_checked)}${p.stale && ", recount"}</td></tr>`)}</table></div>
     ${places.length > 10 ? h`<button class="quiet" data-do="all-places" style="margin-top:12px">${ui.allPlaces ? "Show fewer" : `Show all ${places.length}`}</button>` : ""}` : h`<p>Loading</p>`}</section>
+  ${crowd(d.people)}
   <div class="two"><section class="block"><h2>Beds</h2><p><b>${d.beds.free}</b> beds reported free across ${d.beds.shelters} shelters. ${d.beds.unsure ? h`<b>${d.beds.unsure}</b> shelters have not confirmed their count today, so call them first.` : "Every shelter has confirmed today."}</p>
       <p>${n(d.beds.moving, "group")} moving now, ${n(d.beds.arrived, "person", "people")} arrived.</p>${no.length ? h`<h3 style="margin-top:14px">Why people said no to a shelter</h3><ul>${no.map(([k, q]) => h`<li>${NO[k]}: ${q}</li>`)}</ul>` : ""}</section>
     <section class="block"><h2>Safety checks</h2><p><b>${d.checks.open}</b> open, <b>${d.checks.safe}</b> ended with the person safe, <b>${d.checks.police}</b> reported to the police.</p>
       <p class="small soft">Names are never shown to admins.</p>${d.access.length ? h`<details><summary>Who opened which card</summary><ul>${d.access.map(a => h`<li class="small">${a.actor.replace("demo-", "")} opened ${a.person_id}, ${a.why}, ${ago(now - a.at)}</li>`)}</ul></details>` : ""}</section></div>
   <section class="block"><h2>Runs in progress</h2>${d.runs.length ? h`<div class="scroll"><table><tr><th>Volunteer</th><th>From</th><th>To</th><th class="n">Items</th><th>Status</th></tr>
     ${d.runs.map(r => h`<tr><td>${r.volunteer_name}, by ${r.vehicle}</td><td>${r.hub_name}</td><td>${r.drop_name}</td><td class="n">${r.total}</td><td>${r.status === "CLAIMED" ? `Claimed, ${minsLeft(r.expires_at, now)} min left to collect`
-      : r.status === "PICKED_UP" ? `Collected ${ago(now - r.picked_up_at)}` : r.to_return && !("returned" in r) ? `${r.to_return} due back at the hub` : "Waiting for the shelter's count"}</td></tr>`)}</table></div>` : h`<p>No one is out right now.</p>`}</section>
+      : r.let_go ? h`Overdue, collected ${ago(now - r.picked_up_at)} <button class="link" data-do="write-off" data-run="${r.run_id}">Write off ${r.total} items</button>` : r.status === "PICKED_UP" ? `Collected ${ago(now - r.picked_up_at)}` : r.to_return && !("returned" in r) ? h`${r.to_return} due back at the hub <button class="link" data-do="write-off" data-run="${r.run_id}">Write off</button>` : "Waiting for the shelter's count"}</td></tr>`)}</table></div>` : h`<p>No one is out right now.</p>`}</section>
   <section class="block"><h2>Ledger</h2><p class="soft">Lines are only ever added, including corrections.</p><div class="scroll"><table><tr><th>When</th><th>What</th><th>Items</th><th>Hub</th><th>By</th><th>Note</th></tr>
     ${d.ledger.slice(0, 12).map(e => h`<tr><td>${ago(now - e.at)}</td><td>${WHAT[e.kind]}</td><td>${items(e.items)}</td><td>${name[e.hub_id]}</td><td>${e.actor.replace("demo-", "")}</td><td>${e.note}</td></tr>`)}</table></div>
     <details><summary>Correct a stock count</summary><form data-form="adjust" style="max-width:460px"><label>Hub<select name="hub_id">${options(d.hubs.map(x => [x.hub_id, x.name]), ui.hub)}</select></label><label>Item<select name="item">${options(Object.entries(ITEMS))}</select></label>
@@ -75,10 +92,11 @@ export function safety() {
   return h`<div class="phone"><h1>Safety checks, ${place}</h1>
     ${checks.length ? h`<ul class="stack">${checks.map(c => { const card = ui.card?.check_id === c.check_id && ui.card.card; return h`<li class="offer ${c.status === "REPORTED" && "first"}"><div><h3>${REASON[c.reason]}</h3><p>${STEP[c.status]}${c.volunteer_name && `: ${c.volunteer_name}`}. Opened ${ago(now - c.opened_at)}, last shelter ${c.shelter_name}.</p>${c.outcome && h`<p><b>${OUTCOME[c.outcome]}</b></p>`}</div>
       ${card ? h`<div class="card"><h3>${card.name || "No name given"}</h3><dl><dt>Looks like</dt><dd>${card.looks || "Not recorded"}</dd><dt>Usual place</dt><dd>${card.usual_spot || "Not recorded"}</dd><dt>Last seen</dt><dd>${ago(now - card.last_seen)}</dd>
-        <dt>Age</dt><dd>${card.age === "senior" ? "60 or over" : "18 to 59"}${card.children ? `, with ${n(card.children, "child", "children")}` : ""}</dd><dt>Call</dt><dd>${card.contact ? `${card.contact.name}, ${card.contact.phone}. Ask only if they are okay. Do not say where they stayed.` : "No one it is safe to call"}</dd></dl>
+        <dt>Age</dt><dd>${`About ${card.years}`}${card.child_ages.length ? `, with ${n(card.child_ages.length, "child", "children")} aged ${card.child_ages.join(", ")}` : ""}</dd><dt>Call</dt><dd>${card.contact ? `${card.contact.name}, ${card.contact.phone}. Ask only if they are okay. Do not say where they stayed.` : "No one it is safe to call"}</dd></dl>
         ${card.medicine && h`<p><b>Takes medicine every day.</b></p>`}${card.dont_look && h`<p class="err">They asked not to be looked for. Go on only if you believe they are in danger.</p>`}<p class="small">Tell the volunteer only what they need. Do not print, photograph or send this.</p><button class="quiet" data-do="card-off">Put the card away</button></div>`
         : h`<button class="quiet" data-do="check-card" data-id="${c.check_id}">Open the card (this is logged)</button>`}
       ${c.status === "OPEN" ? h`<form data-form="ask" data-id="${c.check_id}">${card && card.dont_look ? tick("in_danger", "I believe they are in danger") : ""}<button class="main">Calls did not help, ask a volunteer</button></form>` : ""}
+      ${["ACCEPTED", "BRIEFED"].includes(c.status) ? h`<button class="quiet" data-do="reassign" data-id="${c.check_id}">Stop waiting, ask someone else</button>` : ""}
       ${c.status === "ACCEPTED" ? h`<form data-form="brief" data-id="${c.check_id}">${tick("id_seen", `I have looked at ${c.volunteer_name}'s ID`, false, "required")}<button class="main">I have told them what they need</button></form>` : ""}
       <details ${on(c.status === "REPORTED", "open")}><summary>Close this check</summary><form data-form="close-check" data-id="${c.check_id}"><label>How it ended<select name="outcome">${options(Object.entries(OUTCOME), c.outcome)}</select></label>${tick("police_told", "The police have been told (112)")}<button>Close the check</button></form></details></li>`; })}</ul>`
     : h`<p>No open checks. One opens by itself when someone does not arrive at their next shelter.</p>`}

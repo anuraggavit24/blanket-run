@@ -6,27 +6,44 @@ Blanket Run sends blankets and warm clothes to the people in Delhi who need them
 
 Built for Winter Hacks (WeMakeDevs x AWS Builder Center).
 
-**What is real in the demo:** 194 street areas and their head counts, from the Housing and Land Rights Network's Winter Plan (October 2024), and night shelter positions on the map. **Everything else is invented:** shelters, homes, people, stock, needs and conditions. Hub positions are our own proposal.
+**What is real in the demo:** 194 street areas and their head counts, from the Housing and Land Rights Network's Winter Plan (October 2024), and night shelter positions on the map. **Everything else is made up by a program:** shelters, homes, people, stock, needs and conditions. Hub positions are our own proposal.
+
+### The 45,000 made-up people
+
+No one in the demo is real. Names are drawn at random. `scripts/population.py` sets the crowd to match what is known about Delhi:
+
+| | Demo | Where the target comes from |
+|---|---|---|
+| In a shelter tonight | 6,700 people in 197 shelters | Shelter board report, 16 December 2026 |
+| Kinds of shelter | 17 for women, 19 for families | Delhi government, winter 2025-26 |
+| Adults who are men | about 8 in 10 | IHRN survey, 2010 |
+| Aged 19 to 36 | just over half of adults | IGSSS, 2010 |
+| Under 18 | 1 in 5 | IHRN survey, 2010 |
+| Families | about 5 people, nearly half of them children | Study of 48 sheltered families, 2018 |
+
+**Our own guesses:** 45,000 people passing through in a year, how long they stay, how often they move, and how many need medicine or a doctor.
 
 ## What makes it work
 
-- **Two volunteers can never get the same blankets, and two groups can never be promised the same bed.** Each change reads, checks and writes in one DynamoDB transaction. If anything changed first, it is redone from fresh data.
-- **Need decides the share, not who gets nothing.** People without a blanket x age weight x how cold the place is. See `backend/allocator.py`.
+- **Two volunteers can never get the same blankets, and two groups can never be promised the same bed.** A small place gets one volunteer at a time. At a big one, a second volunteer is given what is left. Each change reads, checks and writes in one DynamoDB transaction. If anything changed first, it is redone from fresh data.
+- **Need decides the share, not who gets nothing.** People without a blanket x age weight x how cold the place is. A place that one bike can finish is finished in one trip, up to a quarter of the hub's stock. See `backend/allocator.py`.
 - **Nothing used goes out unwashed.** Used items wait in washing and cannot be offered until the hub marks them clean.
 - **Women are offered women-only shelters first,** then family shelters if they have children or a partner, then mixed shelters with a separate women's room, most women there first. Never a men's shelter.
 - **A missed arrival is noticed the same night.** If someone with a card does not reach the next shelter, a safety check opens by itself.
-- **Every item is accounted for.** Hubs count out, shelters count in, differences are flagged. The app has no permission to change or delete a ledger line or the log of who opened a card.
+- **Nobody who goes quiet can block help.** A run not recorded within 3 hours stops counting as help on the way. A safety check not finished within 3 hours goes back to other volunteers.
+- **Families stay together.** Ticking one person ticks their family, children's ages sit on a parent's card, and a shelter is told when part of a family is elsewhere, without being told where.
+- **Every item is accounted for.** Hubs count out, shelters count in, differences are flagged. The app only ever adds ledger lines and has no permission to delete one. (DynamoDB cannot fully stop an overwrite. A locked copy in S3 would.)
 
 ## Who can see what
 
 | Role | Sees | Never sees |
 |---|---|---|
 | Public | Totals by hub area | Any place or person |
-| Volunteer | Runs, free beds, "a check is needed, visit this hub" | Any name. A women-only shelter's name until it accepts |
+| Volunteer | Runs, free beds, "a check is needed, visit this hub" | Any name. A women-only shelter's or children's home's name or address until it accepts, or until they have collected its items |
 | Hub | Stock at every hub | Any person |
 | Safety person | A card, while a check on that person is open at their hub | Other cards |
 | Shelter | Cards of people staying there | Other shelters' cards, or whether they exist |
-| Admin | Stock, totals, card numbers in the log | Any name |
+| Admin | Stock, totals, card numbers in the log | Any name. Groups under 10 are left out of movement totals |
 
 A card says what someone needs, never an illness. A name is optional and Aadhaar is never asked for. Cards delete themselves a year after the last visit.
 
@@ -34,7 +51,9 @@ A card says what someone needs, never an illness. A name is optional and Aadhaar
 
     Browser -> Amplify Hosting (website)
             -> API Gateway -> checks the Cognito sign-in -> Lambda (Python) -> DynamoDB
-    EventBridge Scheduler -> Lambda, every minute -> frees claims and beds nobody used, notices missed arrivals
+    EventBridge Scheduler -> a second Lambda, every minute -> frees claims and beds, notices missed arrivals,
+                             reopens stuck checks -> SNS emails the safety person (no personal details)
+    CloudWatch alarms -> email if the timer fails or stops, or the API keeps failing
 
 | Folder | What is in it |
 |---|---|
@@ -42,10 +61,11 @@ A card says what someone needs, never an illness. A name is optional and Aadhaar
 | `backend/store.py` | Every change to stock, as transactions |
 | `backend/people.py` | Beds, moves, person cards, safety checks |
 | `backend/views.py` | What each role is allowed to see |
+| `backend/tick.py` | The once-a-minute timer |
 | `backend/app.py` | API routes and who may use them |
 | `web/` | The site. No build step. `map.js` draws the map, `hindi.js` holds the Hindi |
 | `template.yaml` | Every AWS resource except the website |
-| `scripts/` | Demo data, demo accounts, website upload |
+| `scripts/` | Made-up people and places, demo accounts, website upload |
 | `tests/` | `python -m pytest` |
 
 ## Run it on your computer (no AWS needed)
@@ -69,6 +89,8 @@ You do everything in the browser. Nothing to install, and no access keys to leak
        git clone https://github.com/YOUR-NAME/blanket-run.git
        cd blanket-run
        bash deploy.sh
+
+   To also get emails about safety checks and failures, use `ALERT_EMAIL=you@example.com bash deploy.sh`, then press Confirm in the email AWS sends you.
 
 7. The last line prints your live site address. Open it on your phone.
 
@@ -95,20 +117,23 @@ Then delete the `blanket-run` app in the Amplify console.
 ## A demo to record
 
 1. **Admin:** the map. Ajmeri Gate is nearly empty, others are well stocked. Approve a tempo.
-2. **Two phones, Asha and Ravi:** both claim the same run. Only one gets it.
-3. **Full shelter:** tick Kanta, find a bed. Women-only shelters come first.
+2. **Two phones, Asha and Ravi:** both open the list, then tap Claim on the top run together. Only one gets it.
+3. **Full shelter:** tick Kanta, find a bed. Women-only shelters come first. Tick Geeta, and her husband is ticked too, so they are offered family shelters.
 4. **Shelter with beds:** say yes, then save the arrival **without** ticking her.
 5. **Safety person:** the check is already there. Open the card, see that the admin only ever sees a card number.
 
 ## Before real use
 
-- Deploy with `DemoMode=off`. While it is on, anyone with the link can open every portal.
+- Deploy with `DEMO=off bash deploy.sh`. While demo mode is on, anyone with the link can open every portal. Turning it off also turns on backups and delete protection.
 - Add a normal sign-in page. Only the one-click demo accounts exist today.
 - Never enter a real person until a lawyer has checked it against India's data protection law, and shelters, NGOs and people who have been homeless have agreed how it is used.
 - The weights, time limits and the order women's shelters are offered are our judgement. Agree them with people who run shelters.
 - Have a Hindi speaker from a shelter check `web/hindi.js`. Error messages are still in English.
 - The bed count only helps if shelters confirm it every evening.
-- Reads scan whole tables. Fine for a demo of one city, not for years of data.
+- Cards are read through an index, but stock, ledger and places are still read whole. Fine for one city's demo, not for years of data.
+- The API allows 30 requests a second, about 180 open screens. Raise it for a real city.
+- All alerts go to one email address. Each hub's safety person should get their own.
+- Backups keep 35 days of history, so a removed card can still exist in a backup for that long. Tell people so.
 
 ## What's next
 

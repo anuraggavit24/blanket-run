@@ -5,6 +5,7 @@ in one DynamoDB transaction that only succeeds if no row changed in between
 (every row has a version number). If something did change, it starts again from
 fresh data. That is what stops two volunteers getting the same blankets.
 """
+import json
 import os
 import random
 import time
@@ -19,7 +20,7 @@ import allocator
 from allocator import ITEMS, people_in
 
 KEY = {"HUBS": "hub_id", "DROPS": "drop_id", "PRIVATE": "drop_id", "RUNS": "run_id", "LEDGER": "entry_id",
-       "PEOPLE": "person_id", "MOVES": "move_id", "CHECKS": "check_id", "ACCESS": "entry_id"}
+       "PEOPLE": "person_id", "MOVES": "move_id", "CHECKS": "check_id", "ACCESS": "entry_id", "META": "meta_id"}
 T = {n: os.environ.get(f"{n}_TABLE", f"blanket-run-{n.lower()}") for n in KEY}
 CLAIM_MINUTES = int(os.environ.get("CLAIM_MINUTES", "20"))
 OVERDUE_MINUTES = 180
@@ -71,14 +72,43 @@ def get(table, key):
     return _unpack(r["Item"]) if "Item" in r else None
 
 
-def scan(table):
-    rows, start = [], {}
+def _pages(read, **args):
     while True:
-        r = db().scan(TableName=T[table], ConsistentRead=True, **start)
-        rows += [_unpack(i) for i in r["Items"]]
+        r = read(**args)
+        yield from map(_unpack, r["Items"])
         if "LastEvaluatedKey" not in r:
-            return rows
-        start = {"ExclusiveStartKey": r["LastEvaluatedKey"]}
+            return
+        args["ExclusiveStartKey"] = r["LastEvaluatedKey"]
+
+
+def scan(table):
+    return list(_pages(db().scan, TableName=T[table], ConsistentRead=True))
+
+
+def everyone():
+    """All person cards, a page at a time. Only the hourly summary reads them all."""
+    return _pages(db().scan, TableName=T["PEOPLE"])
+
+
+def people_at(shelter_id):
+    """Cards whose latest shelter is this one, through an index, so it stays fast with 50,000 cards."""
+    return list(_pages(db().query, TableName=T["PEOPLE"], IndexName="by-shelter", KeyConditionExpression="shelter_id = :s",
+                       ExpressionAttributeValues={":s": {"S": shelter_id}}))
+
+
+FAILED = []                                            # what the once-a-minute timer could not do
+
+
+def each(rows, work, what):
+    """Do work(row) for every row. One bad row is logged and skipped, never allowed to stop the rest."""
+    done = 0
+    for row in rows:
+        try:
+            done += bool(work(row))
+        except Exception as e:
+            FAILED.append(what)
+            print(json.dumps({"level": "error", "doing": what, "row": next((row[k] for k in (*KEY.values(), "job") if k in row and k != "person_id"), ""), "type": type(e).__name__, "message": str(e)}))
+    return done
 
 
 # ---------- transaction building blocks ----------
@@ -209,6 +239,15 @@ def offers_now():
     return allocator.build_plan(hubs, drops)[0], hubs, drops
 
 
+def known_as(drop):
+    """What a volunteer may call a place before holding its items. Some places are never named on a list."""
+    if drop.get("shelter_for") == "women":
+        return f"Women-only shelter, {drop['area']} area"
+    if drop["type"] == "home":
+        return f"{drop['name'].split(',')[0]}, {drop['area']} area"
+    return drop["name"]
+
+
 # ---------- volunteer ----------
 
 def claim(volunteer, name, run_id, drop_id, hub_id, lines, vehicle):
@@ -239,23 +278,27 @@ def claim(volunteer, name, run_id, drop_id, hub_id, lines, vehicle):
         offers, hubs, drops = offers_now()
         match = next((o for o in offers if o["drop_id"] == drop_id and o["hub_id"] == hub_id), None)
         offered = {(x["item"], x["want"]): x["qty"] for x in match["lines"]} if match else {}
-        if any(offered.get((x["item"], x["want"]), 0) < x["qty"] for x in lines):
+        # If others have claimed since this screen loaded, give what is still there rather than refusing.
+        take = [{**x, "qty": min(x["qty"], offered.get((x["item"], x["want"]), 0))} for x in lines]
+        take = [x for x in take if x["qty"]]
+        if not take:
             options = [o for o in offers if o["drop_id"] != drop_id]
             options.sort(key=lambda o: (o["hub_id"] != hub_id, -o["score"]))
-            raise Problem("Someone else claimed these first.", 409,
+            raise Problem("Someone else claimed this run first.", 409,
                           next_offer=public_offer(options[0] if options else match, drops, hubs))
         hub = next(h for h in hubs if h["hub_id"] == hub_id)
         drop = next(d for d in drops if d["drop_id"] == drop_id)
-        for x in lines:
+        for x in take:
             hub["stock"][x["item"]] -= x["qty"]
             add(drop["incoming"], x["want"], x["qty"])
         run = {"run_id": run_id, "kind": "run", "volunteer": volunteer, "volunteer_name": name, "vehicle": vehicle,
                "hub_id": hub_id, "hub_name": hub["name"], "drop_id": drop_id, "drop_name": drop["name"],
-               "drop_type": drop["type"], "lines": lines, "total": total, "status": "CLAIMED",
+               "drop_type": drop["type"], "lines": take, "total": sum(x["qty"] for x in take), "asked": total,
+               "private": known_as(drop) != drop["name"], "shown_as": known_as(drop), "let_go": False, "status": "CLAIMED",
                "claimed_at": now(), "expires_at": now() + CLAIM_MINUTES * 60, "to_return": 0, "missing": 0, "lost": 0}
         return [save("HUBS", hub), save("DROPS", drop), create("RUNS", run),
                 create("RUNS", {"run_id": f"ACTIVE#{volunteer}", "kind": "lock", "active_run": run_id}),
-                entry("RESERVED", volunteer, hub_id, totals(lines), -1, run_id, drop_id)], run
+                entry("RESERVED", volunteer, hub_id, totals(take), -1, run_id, drop_id)], run
     return atomic(build)
 
 
@@ -274,19 +317,53 @@ def release(run_id, actor, status, only_volunteer=None):
         hub, drop = get("HUBS", run["hub_id"]), get("DROPS", run["drop_id"])
         for x in run["lines"]:
             hub["stock"][x["item"]] += x["qty"]
-            drop["incoming"][x["want"]] -= x["qty"]
+            if drop:                                   # the stock goes back even if the place is gone
+                drop["incoming"][x["want"]] -= x["qty"]
         run["status"] = status
-        return [save("HUBS", hub), save("DROPS", drop), save("RUNS", run), unlock(run["volunteer"], run_id),
+        return [save("HUBS", hub), save("RUNS", run), unlock(run["volunteer"], run_id)] + ([save("DROPS", drop)] if drop else []) + [
                 entry("RELEASED", actor, run["hub_id"], totals(run["lines"]), 1, run_id, run["drop_id"], status.lower())], run
     return atomic(build)
 
 
 def expire_old_claims():
-    done = 0
-    for run in scan("RUNS"):
-        if run.get("status") == "CLAIMED" and run["expires_at"] <= now():
-            done += release(run["run_id"], "system", "EXPIRED")["status"] == "EXPIRED"
-    return done
+    due = [r for r in scan("RUNS") if r.get("status") == "CLAIMED" and r["expires_at"] <= now()]
+    return each(due, lambda r: release(r["run_id"], "system", "EXPIRED")["status"] == "EXPIRED", "expire claim")
+
+
+def let_go_overdue():
+    """Collected long ago and never recorded. Stop counting it as help on the way, so someone else can go."""
+    def let_go(row):
+        def build():
+            run = a_run(row["run_id"])
+            if run["status"] != "PICKED_UP" or run["let_go"]:
+                return [], None
+            drop = get("DROPS", run["drop_id"])
+            for x in run["lines"] if drop else ():
+                drop["incoming"][x["want"]] -= x["qty"]
+            run["let_go"] = True
+            return [save("RUNS", run)] + ([save("DROPS", drop)] if drop else []), True
+        return atomic(build)
+    due = [r for r in scan("RUNS") if r.get("status") == "PICKED_UP" and not r["let_go"] and r["picked_up_at"] < now() - OVERDUE_MINUTES * 60]
+    return each(due, let_go, "let go of overdue run")
+
+
+def write_off(actor, run_id):
+    """Admin gives up on a run: its items are recorded as missing and the volunteer is freed."""
+    def build():
+        run = a_run(run_id)
+        overdue = run["status"] == "PICKED_UP" and run["let_go"]
+        unreturned = run["status"] == "DELIVERED" and run["to_return"] and "returned" not in run
+        if not overdue and not unreturned:
+            raise Problem("Only an overdue run can be written off.", 409)
+        lost = totals(run["lines"]) if overdue else totals(run["lines"], "back")
+        if overdue:
+            for x in run["lines"]:
+                x.update(given=0, lost=0, back=x["qty"])
+        run.update(missing=sum(lost.values()), returned=0, to_return=sum(lost.values()), written_off=True,
+                   status="DELIVERED" if unreturned and run["drop_type"] in ("shelter", "home") and "received" not in run else "CLOSED")
+        return [save("RUNS", run), unlock(run["volunteer"], run_id),
+                entry("MISSING", actor, run["hub_id"], lost, 0, run_id, run["drop_id"], "written off by admin")], run
+    return atomic(build)
 
 
 def _street_condition(value):
@@ -321,7 +398,8 @@ def deliver(volunteer, run_id, body):
             set_people(drop, *read_counts(body))
             drop["condition"] = _street_condition(body.get("condition"))
         for x in lines:
-            drop["incoming"][x["want"]] -= x["qty"]
+            if not run["let_go"]:                      # a late delivery was already taken off the count
+                drop["incoming"][x["want"]] -= x["qty"]
             apply_gift(drop, x["want"], x["given"])
         drop.update(verified=True, last_checked=now())
         back, gone = sum(x["back"] for x in lines), sum(lost)
@@ -589,7 +667,7 @@ def find_flags(hubs, drops, runs, ledger):
         if r["lost"]:
             flag("check", f"{r['lost']} reported lost or damaged", who)
         if r["status"] == "PICKED_UP" and r["picked_up_at"] < now() - OVERDUE_MINUTES * 60:
-            flag("check", "Run is overdue", f"{who}. {r['total']} items still out.")
+            flag("check", "Run is overdue", f"{who}. {r['total']} items still out. The place is open to other volunteers again.")
     for d in drops:
         people, given = people_in(d), d["given"].get("blanket", 0)
         if d["type"] in ("street", "transit") and given >= 5 and given > people * 1.5:
@@ -606,4 +684,4 @@ def public_offer(offer, drops, hubs):
         return None
     d = next(x for x in drops if x["drop_id"] == offer["drop_id"])
     h = next(x for x in hubs if x["hub_id"] == offer["hub_id"])
-    return {**offer, "name": d["name"], "type": d["type"], "area": d["area"], "hub_name": h["name"]}
+    return {**offer, "name": known_as(d), "type": d["type"], "area": d["area"], "hub_name": h["name"]}

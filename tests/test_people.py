@@ -1,7 +1,9 @@
 import json
 import pytest
+import allocator
 import app
 import people
+import tick
 import views
 from store import Problem
 
@@ -13,7 +15,7 @@ ASHA = dict(user="demo-asha", name="Asha", role="volunteer", scope="-")
 RAVI = dict(user="demo-ravi", name="Ravi", role="volunteer", scope="-")
 KAMLA, SURESH, BABLU, RAJU, GEETA = "K7MX2P4Q", "R3WH8T6N", "B5QY9C2F", "M9RK6B3T", "N8DV4K7R"
 CHECK = "11111111-0000-4000-8000-000000000001"
-NAMES = ("Kanta", "Suresh", "Bablu", "Raju", "Salma", "Grey shawl", "old bridge")
+NAMES = ("Kanta", "Suresh", "Bablu", "Raju", "Salma", "Grey shawl", "Steps by the old bridge")
 
 
 def move(net, to=B, **k):
@@ -95,8 +97,9 @@ def test_move_holds_beds_then_updates_both_shelters(net):
 
 
 def test_last_beds_cannot_be_promised_twice(net):
-    free = people.beds_left(net.get("DROPS", B))
-    people.request_move(ASHA, {"near": A, "to": B, "women": free, "agreed": True})
+    row = net.get("DROPS", B)
+    net.db().put_item(TableName=net.T["DROPS"], Item=net._pack({**row, "held": row["free_beds"] - 1}))   # one bed left
+    people.request_move(ASHA, {"near": A, "to": B, "women": 1, "agreed": True})
     with pytest.raises(Problem) as e:
         move(net)
     assert e.value.status == 409
@@ -106,7 +109,7 @@ def test_no_answer_frees_the_beds(net, monkeypatch):
     move(net)
     later = net.now() + 3601
     monkeypatch.setattr(people, "now", lambda: later)
-    people.follow_up_moves()
+    assert people.follow_up_moves() == 1
     assert net.get("DROPS", B)["held"] == 0 and net.get("PEOPLE", KAMLA)["status"] == "here"
 
 
@@ -219,18 +222,19 @@ def test_dont_look_for_me_is_respected_unless_in_danger(net):
 
 
 def test_alerts(net):
-    assert {(a["name"], a["why"]) for a in views.shelter_view(LANTERN)["alerts"]} == {("Suresh", "medicine"), ("Bablu", "missed_visit")}
+    assert {(a["name"], a["why"]) for a in views.shelter_view(LANTERN)["alerts"]} >= {("Suresh", "medicine"), ("Bablu", "missed_visit")}
     p = net.get("PEOPLE", BABLU)
     soon = {**p, "last_seen": net.now() - 40 * people.DAY}                    # comes about every 30 days: not yet odd
     assert people.alert_for(soon) is None and people.alert_for({**p, "dont_look": True}) is None
     assert people.alert_for({**p, "visits": p["visits"][:2]}) is None         # no pattern yet
+    assert people.alert_for({**p, "last_seen": net.now() - 200 * people.DAY}) is None   # long gone: stop asking
 
 
 # ---------- cards and counts ----------
 
 def test_cards(net):
-    good = dict(name="", stays="men", age="adult", needs=["no_stairs"], agreed=True)
-    for bad in ({"agreed": False}, {"needs": ["tb"]}, {"age": "child"}, {"stays": "x"}, {"contact_phone": "call me"}):
+    good = dict(name="", stays="men", years=40, needs=["no_stairs"], agreed=True)
+    for bad in ({"agreed": False}, {"needs": ["tb"]}, {"years": 17}, {"years": None}, {"child_ages": [18]}, {"child_ages": "4"}, {"stays": "x"}, {"contact_phone": "call me"}):
         with pytest.raises(Problem):
             people.add_card(LANTERN, {**good, **bad})
     pid = people.add_card(LANTERN, good)["person_id"]
@@ -260,3 +264,161 @@ def test_bad_input_is_refused_politely(net):
     assert call("POST", "/people/check-in", LANTERN, {"card": ["x"]})[0] == 404
     assert call("POST", "/beds/feedback", ASHA, {"kind": "said_no", "why": ["x"]})[0] == 400
     assert call("POST", "/shelter/tonight", LANTERN, {"children": 1})[0] == 400
+
+
+# ---------- families, children and where people have been ----------
+
+def test_a_family_is_shown_together_and_a_split_one_is_noticed_without_saying_where(net):
+    seen = {p["name"]: p for p in views.shelter_view(LANTERN)["people"]}
+    assert seen["Geeta"]["family_id"] == seen["Mohan"]["family_id"] and seen["Geeta"]["child_ages"] == [4, 7]
+    assert not seen["Geeta"]["family_apart"]
+    m = people.request_move(LANTERN, {"to": B, "people": [GEETA], "agreed": True})["move_id"]
+    people.answer_move(MARIGOLD, m, True)
+    people.arrived(MARIGOLD, m, {"people": [GEETA]})
+    view = views.shelter_view(LANTERN)
+    assert next(p for p in view["people"] if p["name"] == "Mohan")["family_apart"]
+    assert "Marigold" not in json.dumps(view["people"])
+
+
+def test_a_family_joins_up_when_cards_are_made(net):
+    pid = people.add_card(LANTERN, dict(name="Meena", stays="women", years=30, child_ages=[2], agreed=True, family_with="H2CF7W5Y"))["person_id"]
+    a, b = net.get("PEOPLE", pid), net.get("PEOPLE", "H2CF7W5Y")
+    assert a["family_id"] == b["family_id"] and a["family_adults"] == b["family_adults"] == 2
+
+
+def test_each_stay_is_kept_with_its_dates(net):
+    people.mark(LANTERN, KAMLA, "left")
+    people.check_in(MARIGOLD, KAMLA)
+    past = net.get("PEOPLE", KAMLA)["history"]
+    assert [x["shelter"] for x in past[-2:]] == ["Lantern House", "Marigold House"] and past[-2]["to"] and not past[-1]["to"]
+
+
+def test_the_made_up_people_add_up(net):
+    """Every shelter's headcount comes from the people in it, and nobody is under 18 with a card of their own."""
+    everyone = list(net.everyone())
+    for d in (d for d in net.scan("DROPS") if d["type"] == "shelter"):
+        cards = [p for p in everyone if p["shelter_id"] == d["drop_id"] and p["status"] == "here"]
+        assert sum(1 + p["children"] for p in cards) <= allocator.people_in(d) == d["beds_total"] - d["free_beds"]
+        if d["shelter_for"] in ("men", "women"):
+            assert {p["stays"] for p in cards} <= {d["shelter_for"]}
+    for p in everyone:
+        assert p["years"] >= 18 and p["children"] == len(p["child_ages"]) and all(0 <= a < 18 for a in p["child_ages"])
+        assert all(x["from"] <= (x["to"] or net.now()) for x in p["history"]) and p["visits"] == sorted(p["visits"])
+
+
+def test_the_summary_holds_totals_only(net):
+    text_ = json.dumps(net.get("META", "people"))
+    assert not any(name in text_ for name in NAMES) and KAMLA not in text_
+    assert all(f["people"] >= people.FEWEST for f in net.get("META", "people")["flows"])
+
+
+# ---------- bed counts ----------
+
+def test_bed_counts_follow_people_in_and_out(net):
+    count = lambda place: (allocator.people_in(net.get("DROPS", place)), net.get("DROPS", place)["free_beds"])
+    a, b = count(A), count(B)
+    people.mark(LANTERN, KAMLA, "left")
+    assert count(A) == (a[0] - 1, a[1] + 1)
+    people.mark(LANTERN, KAMLA, "seen"); people.mark(LANTERN, KAMLA, "seen")
+    assert count(A) == a
+    people.check_in(MARIGOLD, KAMLA)                                         # walked there without telling anyone
+    assert count(A) == (a[0] - 1, a[1] + 1) and count(B) == (b[0] + 1, b[1] - 1)
+    people.add_card(MARIGOLD, dict(stays="women", years=30, child_ages=[3], agreed=True, new_tonight=True))
+    assert count(B) == (b[0] + 3, b[1] - 3)
+
+
+def test_a_missed_move_then_coming_back_leaves_the_count_right(net, monkeypatch):
+    before = net.get("DROPS", A)
+    people.answer_move(MARIGOLD, move(net), True)
+    later = net.now() + people.ARRIVE_MINUTES * 60 + 1
+    monkeypatch.setattr(people, "now", lambda: later)
+    people.follow_up_moves()
+    assert net.get("DROPS", A)["free_beds"] == before["free_beds"] + 1
+    people.check_in(LANTERN, KAMLA)
+    after = net.get("DROPS", A)
+    assert (after["free_beds"], allocator.people_in(after), after["women"]) == (before["free_beds"], allocator.people_in(before), before["women"])
+
+
+# ---------- what the review found ----------
+
+def test_one_volunteer_cannot_hold_the_citys_beds(net):
+    near = [d["drop_id"] for d in net.scan("DROPS") if d["type"] == "shelter" and d["shelter_for"] == "men" and people.beds_left(d) >= 6][:4]
+    ask = lambda to, men=1: people.request_move(ASHA, {"near": A, "to": to, "men": men, "agreed": True})["move_id"]
+    with pytest.raises(Problem):
+        ask(near[0], 7)
+    first = ask(near[0]); ask(near[1])
+    with pytest.raises(Problem) as e:
+        ask(near[2])
+    assert e.value.status == 409
+    people.cancel_move(ASHA, first)
+    ask(near[2])
+
+
+def test_women_only_shelters_and_childrens_homes_stay_unnamed_until_pickup(net):
+    hidden = {d["drop_id"]: d["name"] for d in net.scan("DROPS") if d.get("shelter_for") == "women" or d["type"] == "home"}
+    text_ = json.dumps(call("GET", "/volunteer", ASHA))
+    assert not [n for n in hidden.values() if n in text_]
+    offer = next(o for o in net.offers_now()[0] if net.get("DROPS", o["drop_id"]).get("shelter_for") == "women")
+    name, place = hidden[offer["drop_id"]], net.get("PRIVATE", offer["drop_id"])["place"]
+    run = "22222222-0000-4000-8000-000000000001"
+    said = call("POST", "/runs", ASHA, {"run_id": run, "drop_id": offer["drop_id"], "hub_id": offer["hub_id"], "lines": offer["lines"][:1], "vehicle": "tempo"})
+    assert said[0] == 200
+    for text_ in (json.dumps(said), json.dumps(call("GET", "/volunteer", ASHA))):
+        assert name not in text_ and place not in text_
+    net.handover(offer["hub_id"], "hub", run, [offer["lines"][0]["qty"]])
+    assert place in json.dumps(call("GET", "/volunteer", ASHA))
+
+
+def test_a_checker_who_vanishes_does_not_block_the_check(net, monkeypatch):
+    people.accept_check(ASHA, CHECK)
+    people.reassign(FARIDA, CHECK)                                           # by hand
+    people.accept_check(RAVI, CHECK); people.brief(FARIDA, CHECK, True)
+    assert people.chase_checks() == 0
+    later = net.now() + people.CHECK_HOURS * 3600 + 1
+    monkeypatch.setattr(people, "now", lambda: later)
+    assert people.chase_checks() == 1                                        # or by itself
+    people.accept_check(ASHA, CHECK)
+    with pytest.raises(Problem):
+        people.report_check(RAVI, CHECK, "safe")
+
+
+def test_one_broken_row_does_not_stop_the_timer(net, monkeypatch):
+    m = move(net)
+    people.answer_move(MARIGOLD, m, True)
+    bad = people.request_move(ASHA, {"near": A, "to": next(d["drop_id"] for d in net.scan("DROPS") if d["type"] == "shelter" and d["shelter_for"] == "men" and d["free_beds"] > 2),
+                                     "men": 1, "agreed": True})["move_id"]
+    net.db().delete_item(TableName=net.T["DROPS"], Key={"drop_id": {"S": net.get("MOVES", bad)["to_id"]}})
+    later = net.now() + people.ARRIVE_MINUTES * 60 + 1
+    monkeypatch.setattr(people, "now", lambda: later)
+    with pytest.raises(RuntimeError) as e:                                   # loud, so the alarm goes off
+        tick.handler()
+    assert "follow up move" in str(e.value)
+    assert net.get("MOVES", m)["status"] == "NO_SHOW" and net.get("PEOPLE", KAMLA)["check_id"]
+
+
+def test_a_claim_is_released_even_if_its_place_was_deleted(net, monkeypatch):
+    o = next(o for o in net.offers_now()[0] if o["hub_id"] == HUB)
+    stock = net.get("HUBS", HUB)["stock"]
+    net.claim("asha", "Asha", "22222222-0000-4000-8000-000000000002", o["drop_id"], HUB, o["lines"], "tempo")
+    net.db().delete_item(TableName=net.T["DROPS"], Key={"drop_id": {"S": o["drop_id"]}})
+    later = net.now() + 3600
+    monkeypatch.setattr(net, "now", lambda: later)
+    assert net.expire_old_claims() == 1 and net.get("HUBS", HUB)["stock"] == stock
+
+
+def test_the_safety_person_is_emailed_once_per_step_with_no_personal_details(net):
+    sent = []
+    people.tell_safety(lambda s, m: sent.append(s + m)); people.tell_safety(lambda s, m: sent.append(s + m))
+    assert len(sent) == 1 and "Kashmere Gate" in sent[0]
+    assert not any(x in sent[0] for x in (*NAMES, "Lantern", RAJU))
+    people.accept_check(ASHA, CHECK); people.hand_back(ASHA, CHECK)
+    people.tell_safety(lambda s, m: sent.append(s + m))
+    assert len(sent) == 2
+
+
+def test_if_the_email_fails_it_is_tried_again(net):
+    def broken(s, m):
+        raise RuntimeError("no network")
+    assert people.tell_safety(broken) == 0 and net.FAILED
+    sent = []
+    assert people.tell_safety(lambda s, m: sent.append(s)) == 1

@@ -12,10 +12,11 @@ const KIND = { women: "Women only", family: "Families", men: "Men only", mixed: 
 const MOVE = { REQUESTED: "Waiting for an answer", ACCEPTED: "Accepted, on the way", DECLINED: "Said no", EXPIRED: "No answer", ARRIVED: "Arrived", NO_SHOW: "Did not arrive", CANCELLED: "Cancelled" };
 const FACTS = [["toilet", "Working toilet"], ["female_guard", "Female guard tonight"], ["womens_room", "Separate women's room"], ["lockers", "Lockers"], ["parking", "Room for a cart or rickshaw"]];
 const num = (name, label, value = "", more = "", must = true) => h`<label>${t(label)}<input name="${name}" type="number" inputmode="numeric" min="0" value="${value}" ${new Raw(more)} ${on(must, "required")}></label>`;
+const kids = p => p.child_ages?.length ? `${t("with children aged")} ${p.child_ages.join(", ")}` : "";
 const needs = list => list.length ? h`<ul class="needs">${list.map(k => h`<li>${t(NEED[k])}</li>`)}</ul>` : "";
 const ONE = { men: "man", women: "woman", children: "child" };
 const party = m => [["men", m.men], ["women", m.women], ["children", m.children]].filter(([, q]) => q).map(([k, q]) => `${q} ${t(q === 1 ? ONE[k] : k)}`).join(", ");
-const day = secs => new Date(secs * 1000).toLocaleDateString(state.ui.hindi ? "hi-IN" : "en-IN", { day: "numeric", month: "short" });
+const day = secs => new Date(secs * 1000).toLocaleDateString(state.ui.hindi ? "hi-IN" : "en-IN", { day: "numeric", month: "short", timeZone: "Asia/Kolkata" });
 
 export const partyFields = p => h`<div class="row">${num("men", "Men", p?.men ?? 0)}${num("women", "Women", p?.women ?? 0)}${num("children", "Children", p?.children ?? 0)}</div>`;
 
@@ -55,20 +56,30 @@ function tonight() {
 }
 
 function folk() {
-  const { people, now } = state.data;
+  const { people, now } = state.data, find = (state.ui.find || "").trim().toLowerCase();
+  const shown = people.filter(p => !find || `${p.name} ${p.person_id}`.toLowerCase().includes(find)), done = new Set(), groups = [];
+  for (const p of shown) {                                    // a family is one entry on the list
+    if (done.has(p.person_id)) continue;
+    const group = p.family_id ? people.filter(q => q.family_id === p.family_id) : [p];
+    group.forEach(q => done.add(q.person_id)); groups.push(group);
+  }
   return h`<section class="offer"><h2>${t("Someone with a card has come")}</h2><form class="claim" data-form="check-in"><label>${t("Card number")}<input name="card" autocomplete="off" autocapitalize="characters" maxlength="12" required></label><button>${t("Check in")}</button></form></section>
     <button class="main wide" data-do="card-new">${t("Make a new card")}</button>
-    <section><h2>${t("Staying here")}</h2>${people.length ? h`<ul class="stack">${people.map(p => h`<li class="offer"><div><h3>${p.name || t("No name given")}</h3><p class="small soft">${p.person_id}, ${t("last seen")} ${ago(now - p.last_seen)}</p>${p.leave_by ? h`<p><b>${t("must leave by")} ${day(p.leave_by)}</b></p>` : ""}</div>${needs(p.needs)}
-      ${p.status === "moving" ? h`<p>${t("moving")}</p>` : h`<div class="row tri"><button data-do="person" data-what="seen" data-id="${p.person_id}">${t("Seen tonight")}</button><button class="quiet" data-do="card-open" data-id="${p.person_id}">${t("Open card")}</button><button class="quiet" data-do="person" data-what="left" data-id="${p.person_id}">${t("Has left")}</button></div>`}</li>`)}</ul>` : h`<p>${t("Nobody here has a card yet.")}</p>`}</section>`;
+    <section><h2>${t("Staying here")} (${people.length})</h2><label>${t("Find by name or card number")}<input type="search" data-change="find" data-live value="${state.ui.find || ""}" autocomplete="off"></label>
+      ${groups.length ? h`<ul class="stack">${groups.map(g => h`<li class="offer ${g.length > 1 && "family"}">${g.length > 1 ? h`<p class="tag">${t("Family")}</p>` : ""}${g.map(p => h`<div class="one"><div><h3>${p.name || t("No name given")}</h3><p>${p.years} ${t("years old")}${p.child_ages.length ? `, ${kids(p)}` : ""}</p><p class="small soft">${p.person_id}, ${t("last seen")} ${ago(now - p.last_seen)}</p>${p.family_apart ? h`<p class="apart">${t("Some of this family is in another shelter. Ask if they want to be together.")}</p>` : ""}${p.leave_by ? h`<p><b>${t("must leave by")} ${day(p.leave_by)}</b></p>` : ""}</div>${needs(p.needs)}
+      ${p.status === "moving" ? h`<p>${t("moving")}</p>` : h`<div class="row tri"><button data-do="person" data-what="seen" data-id="${p.person_id}">${t("Seen tonight")}</button><button class="quiet" data-do="card-open" data-id="${p.person_id}">${t("Open card")}</button><button class="quiet" data-do="person" data-what="left" data-id="${p.person_id}">${t("Has left")}</button></div>`}</div>`)}</li>`)}</ul>` : h`<p>${t(find ? "Nobody here matches that." : "Nobody here has a card yet.")}</p>`}</section>`;
 }
 
 function cardForm(c) {
   const isNew = !c.person_id, text = (name, label, value, more = "") => h`<label>${t(label)}<input name="${name}" value="${value}" autocomplete="off" maxlength="120" ${new Raw(more)}></label>`;
   return h`<section class="offer"><h2>${t("Their card")}${c.person_id && h` <span class="tag">${c.person_id}</span>`}</h2><form data-form="card" data-id="${c.person_id}">${text("name", "Name or nickname, if they want to give one", c.name)}
-      <div class="row"><label>${t("Would rather stay in")}<select name="stays">${options([["women", t("Women's shelter")], ["men", t("Men's shelter")]], c.stays)}</select></label><label>${t("Age")}<select name="age">${options([["adult", t("18 to 59")], ["senior", t("60 or over")]], c.age)}</select></label></div>
-      <div class="row">${num("children", "Children with them", c.children || 0, 'max="10"')}<label>${t("Clothes size")}<select name="size">${options([["", t("Not sure")], ["as", t("Small")], ["am", t("Medium")], ["al", t("Large")]], c.size)}</select></label></div>
+      <div class="row"><label>${t("Would rather stay in")}<select name="stays">${options([["women", t("Women's shelter")], ["men", t("Men's shelter")]], c.stays)}</select></label>${num("years", "Age, roughly", c.years ?? "", 'min="18" max="110"')}</div>
+      <div class="row">${text("child_ages", "Ages of children with them, like 4, 7", c.child_ages?.join(", "), 'pattern="[0-9, ]*" inputmode="text"')}<label>${t("Clothes size")}<select name="size">${options([["", t("Not sure")], ["as", t("Small")], ["am", t("Medium")], ["al", t("Large")]], c.size)}</select></label></div>
+      ${isNew ? h`<label>${t("Family already here")}<select name="family_with">${options([["", t("No one")], ...state.data.people.filter(p => p.status === "here").map(p => [p.person_id, `${p.name || t("No name given")}, ${p.years}`])], "")}</select></label>
+        ${tick("new_tonight", t("They have just arrived and are not in tonight's count yet"), true)}` : ""}
+      ${c.history?.length ? h`<h3>${t("Where they have stayed")}</h3><ol class="path">${[...c.history].reverse().map(x => h`<li><b>${x.shelter}</b>, ${x.area}<br><span class="small soft">${day(x.from)} ${t("to")} ${x.to ? day(x.to) : t("now")}</span></li>`)}</ol>` : ""}
       <h3>${t("What they need")}</h3><p class="small">${t("Write what they need, never an illness.")}</p><div>${Object.entries(NEED).map(([k, s]) => tick(`n:${k}`, t(s), c.needs?.includes(k)))}</div>
-      <label>${t("Has to leave by, if there is a date")}<input type="date" name="leave_by" value="${c.leave_by ? new Date(c.leave_by * 1000).toISOString().slice(0, 10) : ""}"></label>
+      <label>${t("Has to leave by, if there is a date")}<input type="date" name="leave_by" value="${c.leave_by ? new Date(c.leave_by * 1000).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }) : ""}"></label>
       <h3>${t("If they go missing")}</h3>${text("looks", "How to recognise them", c.looks)}${text("usual_spot", "Where they usually are", c.usual_spot)}<div class="row">${text("contact_name", "Someone to call", c.contact?.name)}${text("contact_phone", "Phone", c.contact?.phone, 'inputmode="tel"')}</div>
       ${tick("contact_safe", t("They say it is safe to call this person"), c.contact?.safe)}${tick("dont_look", t("They do not want anyone to look for them"), c.dont_look)}
       ${isNew ? h`<div class="agree">${tick("agreed", t("They agree to having a card"), false, "required")}<p class="small">${t("Saying no never costs someone a bed. Never ask for Aadhaar.")}</p></div>` : h`<p class="small soft">${t("Every time a card is opened, it is written down.")}</p>`}
@@ -79,6 +90,6 @@ function cardForm(c) {
 function moving() {
   const { people, moves_out, now } = state.data, { party: p } = state.ui, here = people.filter(x => x.status === "here");
   return h`${moves_out.length ? h`<section><h2>${t("Leaving here")}</h2><ul class="stack">${moves_out.map(m => h`<li class="offer"><h3>${party(m)}</h3><p>${t("to")} ${m.to_name}. ${t(MOVE[m.status])}${m.status === "REQUESTED" ? `, ${minsLeft(m.hold_until, now)} ${t("min left")}` : ""}</p>${["REQUESTED", "ACCEPTED"].includes(m.status) ? h`<button class="quiet" data-do="move-cancel" data-id="${m.move_id}">${t("Cancel")}</button>` : ""}</li>`)}</ul></section>` : ""}
-    <section class="offer"><h2>${t("Move people to a free bed")}</h2><form data-form="beds">${here.length ? h`<div><h3>${t("Who is moving")}</h3>${here.map(x => tick(`p:${x.person_id}`, h`${x.name || `${t("No name given")}, ${x.person_id}`}${needs(x.needs)}`, p?.people?.includes(x.person_id)))}</div>` : ""}
+    <section class="offer"><h2>${t("Move people to a free bed")}</h2><form data-form="beds">${here.length ? h`<div><h3>${t("Who is moving")}</h3><p class="small soft">${t("Ticking one person ticks their family too.")}</p>${h`<div class="pick">${here.map(x => tick(`p:${x.person_id}`, h`${x.name || `${t("No name given")}, ${x.person_id}`}, ${x.years}${x.child_ages.length ? `, ${kids(x)}` : ""}${needs(x.needs)}`, p?.people?.includes(x.person_id), `data-family="${x.family_id}"`))}</div>`}</div>` : ""}
       <h3>${t("Others, without a card")}</h3>${partyFields(p)}${tick("near_hospital", t("Must stay near here, for a hospital"), p?.near_hospital)}${tick("agreed", t("I asked, and they want to move"), p?.agreed, "required")}<button class="main">${t("Find a bed")}</button></form></section>${bedList()}`;
 }

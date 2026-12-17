@@ -28,13 +28,17 @@ export function volunteer() {
 }
 
 function runs() {
-  const { data, ui } = state, list = data.offers.filter(o => ui.zone === "all" || o.hub_id === ui.zone).slice(0, 10);
+  const { data, ui } = state, here = data.offers.filter(o => ui.zone === "all" || o.hub_id === ui.zone);
+  const small = ui.vehicle === "tempo" ? [] : here.filter(o => o.total >= Math.min(3, o.need) && o.need <= Math.min(data.one_at_a_time, data.vehicles[ui.vehicle])).sort((a, b) => b.urgency - a.urgency || b.need - a.need || (a.drop_id < b.drop_id ? -1 : 1)).slice(0, 5);
+  const big = here.filter(o => !small.includes(o)).slice(0, 8);
   return h`<h1>Where you are needed</h1>
     ${ui.next && h`<div class="next"><div><h3>${ui.next.message}</h3><p class="soft">Nothing was taken from stock for you.</p></div>${ui.next.offer ? h`<p>Next best: <b>${ui.next.offer.name}</b>. ${ui.next.offer.reason}.</p>
       <button data-do="claim-next">Claim ${sum(load(ui.next.offer.lines, data.vehicles[ui.vehicle]), x => x.qty)} items for ${ui.next.offer.name}</button>` : ""}<button class="quiet" data-do="next-off">See all runs</button></div>`}
     <div class="row wide"><label>Collect from<select data-change="zone"><option value="all">Any hub</option>${options(data.hubs.map(x => [x.hub_id, x.name]), ui.zone)}</select></label>
       <label>Travelling by<select data-change="vehicle">${options(Object.entries(VEHICLE), ui.vehicle)}</select></label></div>
-    ${list.length ? h`<ul class="stack">${list.map((o, i) => offerCard(o, i === 0))}</ul>` : h`<p>No runs from this hub right now. Try any hub, or check back when more stock arrives.</p>`}
+    ${small.length ? h`<section><h2>Small places</h2><p class="small">One volunteer at a time, so nobody makes a wasted trip.</p><ul class="stack">${small.map((o, i) => offerCard(o, i === 0))}</ul></section>` : ""}
+    ${big.length ? h`<section><h2>Biggest need</h2><p class="small">Several volunteers can help here.</p><ul class="stack">${big.map((o, i) => offerCard(o, !small.length && i === 0))}</ul></section>` : ""}
+    ${here.length ? "" : h`<p>No runs from this hub right now. Try any hub, or check back when more stock arrives.</p>`}
     <button class="quiet wide" data-do="spot-on">Add a place you found</button>`;
 }
 

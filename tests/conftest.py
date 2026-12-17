@@ -7,18 +7,20 @@ import pytest
 from moto import mock_aws
 
 
+@pytest.fixture(scope="session")
+def packed():
+    import local_db, seed_data
+    return local_db.pack(seed_data.rows(3000))                # a smaller crowd keeps the tests quick
+
+
 @pytest.fixture
-def net():
+def net(packed):
     """A fresh simulated network in an in-memory copy of DynamoDB."""
-    import store, seed_data
+    import local_db, store
     with mock_aws():
         store._client = None
-        for t, name in store.T.items():
-            store.db().create_table(TableName=name, BillingMode="PAY_PER_REQUEST",
-                                    KeySchema=[{"AttributeName": store.KEY[t], "KeyType": "HASH"}],
-                                    AttributeDefinitions=[{"AttributeName": store.KEY[t], "AttributeType": "S"}])
-        for t, items in seed_data.rows().items():
-            for i in items:
-                store.db().put_item(TableName=store.T[t], Item=store._pack(i))
+        store.FAILED.clear()
+        local_db.create_tables()
+        local_db.load(packed)
         yield store
         store._client = None

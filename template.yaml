@@ -12,64 +12,108 @@ Parameters:
     Type: Number
     Default: 20
     Description: How long a volunteer has to collect before a claim is released.
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Where safety check alerts and failure alarms go. Leave empty for none.
+
+Conditions:
+  HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  RealUse: !Equals [!Ref DemoMode, "off"]      # backups and delete protection, once real data could be in here
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]
+    CodeUri: backend/
 
 Resources:
   # ---------- data ----------
   HubsTable:
     Type: AWS::DynamoDB::Table
     Properties:
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
+      DeletionProtectionEnabled: !If [RealUse, true, false]
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: hub_id, AttributeType: S}]
       KeySchema: [{AttributeName: hub_id, KeyType: HASH}]
   DropsTable:
     Type: AWS::DynamoDB::Table
     Properties:
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
+      DeletionProtectionEnabled: !If [RealUse, true, false]
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: drop_id, AttributeType: S}]
       KeySchema: [{AttributeName: drop_id, KeyType: HASH}]
   PrivateTable:             # exact places, kept apart from everything else
     Type: AWS::DynamoDB::Table
     Properties:
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
+      DeletionProtectionEnabled: !If [RealUse, true, false]
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: drop_id, AttributeType: S}]
       KeySchema: [{AttributeName: drop_id, KeyType: HASH}]
   RunsTable:
     Type: AWS::DynamoDB::Table
     Properties:
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
+      DeletionProtectionEnabled: !If [RealUse, true, false]
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: run_id, AttributeType: S}]
       KeySchema: [{AttributeName: run_id, KeyType: HASH}]
   LedgerTable:
     Type: AWS::DynamoDB::Table
     Properties:
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
+      DeletionProtectionEnabled: !If [RealUse, true, false]
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: entry_id, AttributeType: S}]
       KeySchema: [{AttributeName: entry_id, KeyType: HASH}]
   PeopleTable:            # person cards. Deleted by DynamoDB a year after the last visit
     Type: AWS::DynamoDB::Table
     Properties:
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
+      DeletionProtectionEnabled: !If [RealUse, true, false]
       BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions: [{AttributeName: person_id, AttributeType: S}]
+      AttributeDefinitions: [{AttributeName: person_id, AttributeType: S}, {AttributeName: shelter_id, AttributeType: S}]
       KeySchema: [{AttributeName: person_id, KeyType: HASH}]
+      GlobalSecondaryIndexes:                   # so a shelter loads its own people, not all 45,000 cards
+        - IndexName: by-shelter
+          KeySchema: [{AttributeName: shelter_id, KeyType: HASH}]
+          Projection: {ProjectionType: ALL}
       TimeToLiveSpecification: {AttributeName: delete_after, Enabled: true}
   MovesTable:             # groups going from one shelter to another
     Type: AWS::DynamoDB::Table
     Properties:
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
+      DeletionProtectionEnabled: !If [RealUse, true, false]
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: move_id, AttributeType: S}]
       KeySchema: [{AttributeName: move_id, KeyType: HASH}]
   ChecksTable:            # safety checks. Hold a card number, never a name
     Type: AWS::DynamoDB::Table
     Properties:
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
+      DeletionProtectionEnabled: !If [RealUse, true, false]
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: check_id, AttributeType: S}]
       KeySchema: [{AttributeName: check_id, KeyType: HASH}]
   AccessTable:            # who opened which card, and why
     Type: AWS::DynamoDB::Table
     Properties:
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
+      DeletionProtectionEnabled: !If [RealUse, true, false]
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: entry_id, AttributeType: S}]
       KeySchema: [{AttributeName: entry_id, KeyType: HASH}]
+  MetaTable:              # the hourly summary. Totals only
+    Type: AWS::DynamoDB::Table
+    Properties:
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
+      DeletionProtectionEnabled: !If [RealUse, true, false]
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: meta_id, AttributeType: S}]
+      KeySchema: [{AttributeName: meta_id, KeyType: HASH}]
 
   # ---------- sign-in ----------
   UserPool:
@@ -116,11 +160,8 @@ Resources:
   ApiFunction:
     Type: AWS::Serverless::Function
     Properties:
-      CodeUri: backend/
       Handler: app.handler
-      Runtime: python3.13
-      Architectures: [arm64]
-      MemorySize: 512
+      MemorySize: 1024                        # more memory also means a faster processor
       Timeout: 15
       LoggingConfig: {LogGroup: !Ref ApiLogs}
       Environment:
@@ -134,6 +175,7 @@ Resources:
           MOVES_TABLE: !Ref MovesTable
           CHECKS_TABLE: !Ref ChecksTable
           ACCESS_TABLE: !Ref AccessTable
+          META_TABLE: !Ref MetaTable
           USER_POOL_ID: !Ref UserPool
           CLIENT_ID: !Ref UserPoolClient
           DEMO_MODE: !Ref DemoMode
@@ -149,9 +191,15 @@ Resources:
             - Effect: Allow                     # to free a volunteer for another run, and to remove a card when asked
               Action: dynamodb:DeleteItem
               Resource: [!GetAtt RunsTable.Arn, !GetAtt PeopleTable.Arn]
-            - Effect: Allow                     # no delete and no update: the app cannot remove history
+            - Effect: Allow                     # no delete: history cannot be removed
               Action: [dynamodb:Scan, dynamodb:PutItem]
               Resource: [!GetAtt LedgerTable.Arn, !GetAtt AccessTable.Arn]
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub ${PeopleTable.Arn}/index/by-shelter
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !GetAtt MetaTable.Arn
             - Effect: Allow
               Action: cognito-idp:AdminInitiateAuth
               Resource: !GetAtt UserPool.Arn
@@ -171,12 +219,108 @@ Resources:
         Write:
           Type: HttpApi
           Properties: {ApiId: !Ref Api, Method: POST, Path: "/{proxy+}"}
-        ExpireClaims:
+
+  # ---------- the once-a-minute timer, kept apart from the API ----------
+  TimerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {RetentionInDays: 14}
+
+  TimerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: tick.handler
+      MemorySize: 1024
+      Timeout: 55
+      LoggingConfig: {LogGroup: !Ref TimerLogs}
+      EventInvokeConfig: {MaximumRetryAttempts: 0}
+      Environment:
+        Variables:
+          HUBS_TABLE: !Ref HubsTable
+          DROPS_TABLE: !Ref DropsTable
+          PRIVATE_TABLE: !Ref PrivateTable
+          RUNS_TABLE: !Ref RunsTable
+          LEDGER_TABLE: !Ref LedgerTable
+          PEOPLE_TABLE: !Ref PeopleTable
+          MOVES_TABLE: !Ref MovesTable
+          CHECKS_TABLE: !Ref ChecksTable
+          ACCESS_TABLE: !Ref AccessTable
+          META_TABLE: !Ref MetaTable
+          CLAIM_MINUTES: !Ref ClaimMinutes
+          ALERT_TOPIC: !If [HasEmail, !Ref AlertTopic, ""]
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Scan, dynamodb:PutItem]
+              Resource: [!GetAtt HubsTable.Arn, !GetAtt DropsTable.Arn, !GetAtt RunsTable.Arn, !GetAtt PeopleTable.Arn,
+                         !GetAtt MovesTable.Arn, !GetAtt ChecksTable.Arn, !GetAtt MetaTable.Arn]
+            - Effect: Allow                     # to free a volunteer whose claim ran out
+              Action: dynamodb:DeleteItem
+              Resource: !GetAtt RunsTable.Arn
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt LedgerTable.Arn
+            - !If
+              - HasEmail
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+              - !Ref AWS::NoValue
+      Events:
+        EveryMinute:
           Type: ScheduleV2
           Properties:
             ScheduleExpression: rate(1 minute)
-            Input: '{"task": "expire-claims"}'
             RetryPolicy: {MaximumRetryAttempts: 0}
+
+  # ---------- telling someone ----------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasEmail
+    Properties:
+      Subscription: [{Protocol: email, Endpoint: !Ref AlertEmail}]
+  TimerFailed:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A job in the timer failed. Open the TimerLogs log group to see which row.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref TimerFunction}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasEmail, [!Ref AlertTopic], !Ref AWS::NoValue]
+  TimerStopped:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The timer has not run for 10 minutes, so missed arrivals are not being noticed.
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions: [{Name: FunctionName, Value: !Ref TimerFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: !If [HasEmail, [!Ref AlertTopic], !Ref AWS::NoValue]
+  ApiErrors:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The API has failed for people 5 times in 5 minutes.
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions: [{Name: ApiId, Value: !Ref Api}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasEmail, [!Ref AlertTopic], !Ref AWS::NoValue]
 
 Outputs:
   ApiUrl: {Value: !Sub "https://${Api}.execute-api.${AWS::Region}.amazonaws.com"}
@@ -190,3 +334,4 @@ Outputs:
   MovesTable: {Value: !Ref MovesTable}
   ChecksTable: {Value: !Ref ChecksTable}
   AccessTable: {Value: !Ref AccessTable}
+  MetaTable: {Value: !Ref MetaTable}

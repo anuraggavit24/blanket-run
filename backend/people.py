@@ -5,7 +5,7 @@ Rules this file enforces, whatever the website shows:
     safety person while a check on them is open. Every opening is written down.
   * Volunteers never receive a name, a description or a place to look.
   * A card says what someone needs, never an illness. There is no box for one.
-  * Children are only a number on a parent's card, and are never moved alone.
+  * Children have no card and no name: only their ages, on a parent's card. They are never moved alone.
 """
 import os
 import secrets
@@ -19,6 +19,9 @@ from store import Problem, atomic, create, get, must, now, save, scan, text, who
 HOLD_MINUTES = int(os.environ.get("HOLD_MINUTES", "60"))         # for the other shelter to answer
 ARRIVE_MINUTES = int(os.environ.get("ARRIVE_MINUTES", "180"))    # then someone starts asking where they are
 BED_COUNT_HOURS = 24
+CHECK_HOURS = 3                                                  # a volunteer has this long before someone else is asked
+OPEN_REQUESTS = {"volunteer": 2, "shelter": 10}                  # so one account cannot hold a city's beds
+GROUP = {"volunteer": 6, "shelter": 50}
 KEEP_DAYS = 365
 NEAR_KM = 3
 DAY = 86400
@@ -105,6 +108,10 @@ def request_move(me, body):
         raise Problem("Ask them first. Nobody is moved without saying yes.")
 
     def build():
+        desk = get("MOVES", f"DESK#{me['user']}") or {"move_id": f"DESK#{me['user']}", "kind": "desk", "open": []}
+        still = [i for i in desk["open"] if (get("MOVES", i) or {}).get("status") in ("REQUESTED", "ACCEPTED")]
+        if len(still) >= OPEN_REQUESTS[me["role"]]:
+            raise Problem(f"You already have {len(still)} requests open. Finish or cancel one first.", 409)
         people, extra = [], {k: whole(body.get(k, 0), k.capitalize(), 0, 50) for k in ("men", "women", "children")}
         party = dict(extra)
         for pid in ids:
@@ -116,6 +123,8 @@ def request_move(me, body):
             party["children"] += p["children"]
         read_party(party)
         size = sum(party.values())
+        if size > GROUP[me["role"]]:
+            raise Problem(f"You can ask for up to {GROUP[me['role']]} beds at a time.")
         to = must("DROPS", body.get("to"), "shelter")
         if to["type"] != "shelter" or not fits(to, party) or to["drop_id"] == me["scope"]:
             raise Problem("That shelter is not right for these people.")
@@ -130,13 +139,25 @@ def request_move(me, body):
                 "to_id": to["drop_id"], "to_name": to["name"], "to_women_only": to["shelter_for"] == "women",
                 **party, "extra": extra, "seniors": sum(p["age"] == "senior" for p in people), "people": ids,
                 "needs": sorted({n for p in people for n in p["needs"]}),
-                "at": now(), "hold_until": now() + HOLD_MINUTES * 60, "arrive_by": 0}
-        writes = [save("DROPS", to), create("MOVES", move)]
+                "at": now(), "hold_until": now() + HOLD_MINUTES * 60, "arrive_by": 0, "kind": "move"}
+        desk["open"] = still + [move["move_id"]]
+        writes = [save("DROPS", to), create("MOVES", move), save("MOVES", desk) if "version" in desk else create("MOVES", desk)]
         for p in people:
             p["status"] = "moving"
             writes.append(save("PEOPLE", p))
         return writes, {"move_id": move["move_id"]}
     return atomic(build)
+
+
+def moves():
+    return [m for m in scan("MOVES") if m["kind"] == "move"]
+
+
+def a_move(move_id):
+    m = must("MOVES", move_id, "request")
+    if m["kind"] != "move":
+        raise Problem("That request does not exist.", 404)
+    return m
 
 
 def _size(m):
@@ -153,7 +174,7 @@ def _take_off(d, m, children, adults, seniors):
 
 def answer_move(me, move_id, yes):
     def build():
-        m = must("MOVES", move_id, "request")
+        m = a_move(move_id)
         if m["to_id"] != me["scope"]:
             raise Problem("That request is for a different shelter.", 403)
         if m["status"] != "REQUESTED":
@@ -167,7 +188,7 @@ def answer_move(me, move_id, yes):
 
 def cancel_move(me, move_id):
     def build():
-        m = must("MOVES", move_id, "request")
+        m = a_move(move_id)
         if m["by"] != me["user"]:
             raise Problem("That is not your request.", 403)
         if m["status"] not in ("REQUESTED", "ACCEPTED"):
@@ -196,7 +217,7 @@ def arrived(me, move_id, body):
         raise Problem("Tick who arrived.")
 
     def build():
-        m = must("MOVES", move_id, "request")
+        m = a_move(move_id)
         if m["to_id"] != me["scope"]:
             raise Problem("Those people are going to a different shelter.", 403)
         if m["status"] != "ACCEPTED":
@@ -212,9 +233,10 @@ def arrived(me, move_id, body):
             if pid in came:
                 children, women = children + p["children"], women + (p["stays"] == "women")
                 adults, seniors = adults + (p["age"] != "senior"), seniors + (p["age"] == "senior")
-                _visit(p, m["to_id"], to["name"])
+                _visit(p, to)
                 writes.append(save("PEOPLE", p))
             else:
+                p["counted"] = False
                 writes += _open_check(p, "no_show", "system")
         size = children + adults + seniors
         to["held"] = max(0, to["held"] - _size(m))
@@ -236,17 +258,13 @@ def _leave(m):
 
 def follow_up_moves():
     """Once a minute: free beds nobody answered for, and notice people who did not arrive."""
-    for row in scan("MOVES"):
-        late = (row["status"] == "REQUESTED" and row["hold_until"] <= now()) or (row["status"] == "ACCEPTED" and row["arrive_by"] <= now())
-        if not late:
-            continue
-
-        def build(move_id=row["move_id"], was=row["status"]):
-            m = get("MOVES", move_id)
+    def follow(row):
+        def build():
+            m, was = get("MOVES", row["move_id"]), row["status"]
             if m["status"] != was:
-                return [], None
+                return [], False
             if was == "REQUESTED":
-                return _undo(m, "EXPIRED"), None
+                return _undo(m, "EXPIRED"), True
             to = get("DROPS", m["to_id"])
             to["held"] = max(0, to["held"] - _size(m))
             m["status"] = "NO_SHOW"
@@ -254,9 +272,12 @@ def follow_up_moves():
             for pid in m["people"]:
                 p = get("PEOPLE", pid)
                 if p and p["status"] == "moving":
+                    p["counted"] = False
                     writes += _open_check(p, "no_show", "system")
-            return writes, None
-        atomic(build)
+            return writes, True
+        return atomic(build)
+    late = [m for m in moves() if (m["status"] == "REQUESTED" and m["hold_until"] <= now()) or (m["status"] == "ACCEPTED" and m["arrive_by"] <= now())]
+    return store.each(late, follow, "follow up move")
 
 
 def tonight(scope, body):
@@ -302,6 +323,16 @@ def bed_feedback(body):
 
 # ---------- person cards ----------
 
+def _count(d, p, sign):
+    """Keep tonight's headcount and free beds in step when one card comes or goes."""
+    senior, size = p["age"] == "senior", 1 + p["children"]
+    store.set_people(d, max(0, d["children"] + sign * p["children"]), max(0, d["adults"] + sign * (not senior)),
+                     max(0, d["seniors"] + sign * senior), d["covered"])
+    d["women"] = max(0, d["women"] + sign * (p["stays"] == "women"))
+    d["free_beds"] = min(d["beds_total"], max(0, d["free_beds"] - sign * size))
+    p["counted"] = sign > 0
+
+
 def wrote_down(me, person_id, why):
     """Goes in before the card is shown. If it cannot be written, the card is not shown."""
     store.db().transact_write_items(TransactItems=[create("ACCESS", {
@@ -318,8 +349,13 @@ def resident(me, person_id):
 def read_card(body):
     if body.get("stays") not in ("men", "women"):
         raise Problem("Choose where they would rather stay.")
-    if body.get("age") not in ("adult", "senior"):
-        raise Problem("Choose an age group. Cards are for adults.")
+    years = whole(body.get("years"), "Age")
+    if not 18 <= years <= 110:
+        raise Problem("Cards are for adults, 18 and over. Put children's ages on a parent's card.")
+    ages = body.get("child_ages") or []
+    if not isinstance(ages, list) or len(ages) > 10:
+        raise Problem("Give the age of each child, up to 10.")
+    ages = sorted(whole(a, "A child's age", 0, 17) for a in ages)
     needs = body.get("needs") or []
     if not isinstance(needs, list) or set(needs) - set(NEEDS):
         raise Problem("Choose needs from the list.")
@@ -330,29 +366,51 @@ def read_card(body):
                "phone": text(body.get("contact_phone"), "Phone", 0, 20), "safe": body.get("contact_safe") is True}
     if contact["phone"] and not all(c.isdigit() or c in "+- " for c in contact["phone"]):
         raise Problem("That phone number has letters in it.")
-    return {"name": text(body.get("name"), "Name", 0, 60), "stays": body["stays"], "age": body["age"],
-            "children": whole(body.get("children", 0), "Children with them", 0, 10), "needs": sorted(set(needs)), "size": size,
+    return {"name": text(body.get("name"), "Name", 0, 60), "stays": body["stays"], "years": years, "age": "senior" if years >= 60 else "adult",
+            "child_ages": ages, "children": len(ages), "needs": sorted(set(needs)), "size": size,
             "looks": text(body.get("looks"), "How to recognise them", 0, 120),
             "usual_spot": text(body.get("usual_spot"), "Usual place", 0, 120), "contact": contact,
             "dont_look": body.get("dont_look") is True,
             "leave_by": whole(body.get("leave_by", 0), "Leave-by date", 0, 4102444800)}
 
 
-def _visit(p, shelter_id, shelter_name):
-    p.update(status="here", shelter_id=shelter_id, shelter_name=shelter_name, since=now(), last_seen=now(),
-             visits=(p["visits"] + [now()])[-12:], leave_by=0, delete_after=now() + KEEP_DAYS * DAY)
+def _visit(p, shelter):
+    """They are staying somewhere new, or back again. The last eight stays are kept."""
+    _stay_ended(p)
+    p.update(status="here", shelter_id=shelter["drop_id"], shelter_name=shelter["name"], since=now(), last_seen=now(), counted=True,
+             visits=(p["visits"] + [now()])[-12:], leave_by=0, delete_after=now() + KEEP_DAYS * DAY,
+             history=(p["history"] + [{"shelter": shelter["name"], "area": shelter["area"], "from": now(), "to": 0}])[-8:])
+
+
+def _stay_ended(p):
+    if p["history"] and not p["history"][-1]["to"]:
+        p["history"][-1]["to"] = max(p["last_seen"], p["history"][-1]["from"])
 
 
 def add_card(me, body):
     if body.get("agreed") is not True:
         raise Problem("Only make a card if they agree. Saying no never costs someone a bed.")
-    shelter = must("DROPS", me["scope"], "shelter")
-    p = {**read_card(body), "person_id": "".join(secrets.choice(CARD) for _ in range(8)), "visits": [], "check_id": ""}
-    leave_by = p["leave_by"]
-    _visit(p, me["scope"], shelter["name"])
-    p["leave_by"] = leave_by
-    store.db().transact_write_items(TransactItems=[create("PEOPLE", p)])
-    return {"person_id": p["person_id"]}
+    card, pid = read_card(body), "".join(secrets.choice(CARD) for _ in range(8))
+
+    def build():
+        shelter = must("DROPS", me["scope"], "shelter")
+        p = {**card, "person_id": pid, "visits": [], "history": [], "check_id": "", "last_seen": now(), "family_id": "", "family_adults": 1}
+        _visit(p, shelter)
+        p["leave_by"], writes = card["leave_by"], []
+        if body.get("new_tonight") is True:                        # not yet in tonight's numbers
+            _count(shelter, p, 1)
+            writes.append(save("DROPS", shelter))
+        if body.get("family_with"):
+            other = resident(me, body["family_with"])
+            family = [q for q in store.people_at(me["scope"]) if other["family_id"] and q["family_id"] == other["family_id"]] or [other]
+            size = other["family_adults"] + 1
+            p.update(family_id=other["family_id"] or pid, family_adults=size)
+            for q in family:
+                q = get("PEOPLE", q["person_id"])
+                q.update(family_id=p["family_id"], family_adults=size)
+                writes.append(save("PEOPLE", q))
+        return [create("PEOPLE", p)] + writes, {"person_id": pid}
+    return atomic(build)
 
 
 def open_card(me, person_id):
@@ -363,9 +421,15 @@ def open_card(me, person_id):
 
 def edit_card(me, person_id, body):
     def build():
-        p = resident(me, person_id)
-        p.update(read_card(body))
-        return [save("PEOPLE", p)], {"ok": True}
+        p, card, writes = resident(me, person_id), read_card(body), []
+        if p["counted"] and (p["children"], p["age"], p["stays"]) != (card["children"], card["age"], card["stays"]):
+            shelter = get("DROPS", me["scope"])
+            _count(shelter, p, -1)
+            _count(shelter, {**p, **card}, 1)
+            p["counted"] = True
+            writes.append(save("DROPS", shelter))
+        p.update(card)
+        return [save("PEOPLE", p)] + writes, {"ok": True}
     return atomic(build)
 
 
@@ -402,7 +466,16 @@ def check_in(me, card_number):
         if shelter["shelter_for"] in ("men", "women") and shelter["shelter_for"] != p["stays"]:
             raise Problem("This shelter is not the kind they chose. Use Find a bed instead.")
         writes = _close(p, "safe", me["user"]) if p["check_id"] else []
-        _visit(p, me["scope"], shelter["name"])
+        before = p["shelter_id"]
+        if p["counted"] and before != me["scope"]:                  # they walked here from a shelter that still counts them
+            old = get("DROPS", before)
+            if old:
+                _count(old, p, -1)
+                writes.append(save("DROPS", old))
+        if not p["counted"]:
+            _count(shelter, p, 1)
+            writes.append(save("DROPS", shelter))
+        _visit(p, shelter)
         return [save("PEOPLE", p)] + writes, {"name": p["name"]}
     result = atomic(build)
     wrote_down(me, number, "checked in")
@@ -414,10 +487,17 @@ def mark(me, person_id, what):
         p = resident(me, person_id)
         if p["status"] == "moving":
             raise Problem("This person is moving to another shelter.", 409)
+        shelter, writes = get("DROPS", me["scope"]), []
+        if p["counted"] != (what == "seen"):                        # their bed is free again, or taken again
+            _count(shelter, p, 1 if what == "seen" else -1)
+            writes.append(save("DROPS", shelter))
         if what == "left":
+            _stay_ended(p)
             p["status"] = "out"
-            return [save("PEOPLE", p)], {"ok": True}
-        writes = _close(p, "safe", me["user"]) if p["check_id"] else []
+            return [save("PEOPLE", p)] + writes, {"ok": True}
+        writes += _close(p, "safe", me["user"]) if p["check_id"] else []
+        if p["status"] == "out" and p["history"]:
+            p["history"][-1]["to"] = 0
         p.update(last_seen=now(), status="here", delete_after=now() + KEEP_DAYS * DAY)
         return [save("PEOPLE", p)] + writes, {"ok": True}
     return atomic(build)
@@ -433,8 +513,9 @@ def alert_for(p):
             return "medicine"
         return "not_seen" if quiet > 3 * DAY else None
     gaps = [b - a for a, b in zip(p["visits"], p["visits"][1:])]
-    if not p["dont_look"] and len(p["visits"]) >= 3 and quiet > max(2 * DAY, 1.5 * max(gaps)):
-        return "missed_visit"                                     # well past their own longest gap
+    odd = max(2 * DAY, 1.5 * max(gaps, default=0))
+    if not p["dont_look"] and len(p["visits"]) >= 3 and odd < quiet < odd + 30 * DAY:
+        return "missed_visit"                                     # well past their own longest gap, but not long ago
     return None
 
 
@@ -449,7 +530,7 @@ def _open_check(p, reason, actor):
     return [save("PEOPLE", p), create("CHECKS", {
         "check_id": check_id, "person_id": p["person_id"], "reason": reason, "status": "OPEN", "hub_id": shelter["hub_id"],
         "shelter_id": p["shelter_id"], "shelter_name": p["shelter_name"], "opened_at": now(), "opened_by": actor,
-        "volunteer": "", "volunteer_name": "", "outcome": ""})]
+        "volunteer": "", "volunteer_name": "", "outcome": "", "told": False})]
 
 
 def start_check(me, person_id, reason):
@@ -482,7 +563,7 @@ def check_card(me, check_id):
     wrote_down(me, p["person_id"], "safety check")
     contact = p["contact"] if p["contact"]["safe"] and p["contact"]["phone"] and not p["dont_look"] else None
     return {"check_id": check_id, "card": {
-        "name": p["name"], "stays": p["stays"], "age": p["age"], "children": p["children"], "looks": p["looks"],
+        "name": p["name"], "stays": p["stays"], "years": p["years"], "child_ages": p["child_ages"], "looks": p["looks"],
         "usual_spot": p["usual_spot"], "last_seen": p["last_seen"], "dont_look": p["dont_look"], "contact": contact,
         "medicine": "medicine_daily" in p["needs"]}}
 
@@ -495,7 +576,7 @@ def ask_volunteers(me, check_id, in_danger):
         p = must("PEOPLE", c["person_id"], "card")
         if p["dont_look"] and in_danger is not True:
             raise Problem("They asked not to be looked for. Go on only if you believe they are in danger.", 409, dont_look=True)
-        c.update(status="ASKED", asked_at=now())
+        c.update(status="ASKED", asked_at=now(), told=False)
         return [save("CHECKS", c)], {"ok": True}
     return atomic(build)
 
@@ -505,7 +586,7 @@ def accept_check(me, check_id):
         c = must("CHECKS", check_id, "check")
         if c["status"] != "ASKED":
             raise Problem("Someone else has taken this one.", 409)
-        c.update(status="ACCEPTED", volunteer=me["user"], volunteer_name=me["name"])
+        c.update(status="ACCEPTED", volunteer=me["user"], volunteer_name=me["name"], taken_at=now())
         return [save("CHECKS", c)], {"ok": True}
     return atomic(build)
 
@@ -544,10 +625,48 @@ def hand_back(me, check_id):
         c = must("CHECKS", check_id, "check")
         if c["volunteer"] != me["user"] or c["status"] not in ("ACCEPTED", "BRIEFED"):
             raise Problem("That is not your check.", 403)
-        c.update(status="ASKED", volunteer="", volunteer_name="")
-        return [save("CHECKS", c)], {"ok": True}
+        return [_ask_again(c)], {"ok": True}
     return atomic(build)
 
+
+def _ask_again(c):
+    c.update(status="ASKED", asked_at=now(), volunteer="", volunteer_name="", told=False)
+    return save("CHECKS", c)
+
+
+def reassign(me, check_id):
+    """The safety person stops waiting for a volunteer."""
+    def build():
+        c = a_check(me, check_id)
+        if c["status"] not in ("ACCEPTED", "BRIEFED"):
+            raise Problem("No volunteer has this check.", 409)
+        return [_ask_again(c)], {"ok": True}
+    return atomic(build)
+
+
+def chase_checks():
+    """A volunteer who took a check and went quiet does not get to block it."""
+    def chase(row):
+        def build():
+            c = get("CHECKS", row["check_id"])
+            return ([_ask_again(c)], True) if c["status"] in ("ACCEPTED", "BRIEFED") else ([], False)
+        return atomic(build)
+    late = [c for c in scan("CHECKS") if c["status"] in ("ACCEPTED", "BRIEFED") and c["taken_at"] < now() - CHECK_HOURS * 3600]
+    return store.each(late, chase, "chase safety check")
+
+
+def tell_safety(send):
+    """Email the safety person about each check once per step. The message holds no detail about anyone."""
+    hubs = {h["hub_id"]: h["name"] for h in scan("HUBS")}
+
+    def tell(row):
+        c = get("CHECKS", row["check_id"])
+        step = "has opened. Please look at it now." if c["status"] == "OPEN" else "needs a volunteer. Nobody has it yet."
+        send(f"Blanket Run: safety check at {hubs[c['hub_id']]} hub", f"A safety check at {hubs[c['hub_id']]} hub {step}\n\nSign in to see it. No details are sent by email.")
+        c["told"] = True
+        store.db().transact_write_items(TransactItems=[save("CHECKS", c)])
+        return True
+    return store.each([c for c in scan("CHECKS") if c["status"] in ("OPEN", "ASKED") and not c["told"]], tell, "tell safety person")
 
 def close_check(me, check_id, outcome, police_told):
     if outcome not in OUTCOMES:
@@ -566,3 +685,50 @@ def close_check(me, check_id, outcome, police_told):
             writes.append(save("PEOPLE", p))
         return writes, {"ok": True}
     return atomic(build)
+
+
+# ---------- the hourly summary: totals only, for the admin page ----------
+
+AGES = ((18, 24), (25, 34), (35, 44), (45, 59), (60, 110))
+STAYS = ((7, "Under a week"), (30, "1 to 4 weeks"), (90, "1 to 3 months"), (99999, "Over 3 months"))
+FEWEST = 10                                                       # smaller groups are left out, so nobody can be picked out
+
+
+def summarise(cards, at):
+    s = {"cards": 0, "children": 0, "here": 0, "here_children": 0, "men": 0, "women": 0, "with_children": 0, "new_week": 0, "moved_month": 0,
+         "ages": [0] * len(AGES), "child_ages": [0, 0, 0], "stays": [0] * len(STAYS)}
+    families, flows, areas = {}, {}, {}
+    for p in cards:
+        s["cards"] += 1
+        s["children"] += p["children"]
+        s["new_week"] += p["visits"][0] > at - 7 * DAY if p["visits"] else 0
+        past = p["history"]
+        if len(past) > 1 and past[-1]["from"] > at - 30 * DAY and past[-2]["area"] != past[-1]["area"]:
+            s["moved_month"] += 1
+            store.add(flows, (past[-2]["area"], past[-1]["area"]), 1)
+        if p["status"] != "here":
+            continue
+        s["here"] += 1
+        s["here_children"] += p["children"]
+        s["men" if p["stays"] == "men" else "women"] += 1
+        s["with_children"] += p["children"] > 0
+        s["ages"][next(i for i, (_, top) in enumerate(AGES) if p["years"] <= top)] += 1
+        for a in p["child_ages"]:
+            s["child_ages"][0 if a < 5 else 1 if a < 13 else 2] += 1
+        s["stays"][next(i for i, (top, _) in enumerate(STAYS) if (at - p["since"]) / DAY < top)] += 1
+        store.add(areas, past[-1]["area"], 1)
+        if p["family_id"]:
+            families.setdefault(p["family_id"], []).append(p["shelter_id"])
+    s["families"] = sum(len(f) > 1 for f in families.values())
+    s["families_apart"] = sum(len(set(f)) > 1 for f in families.values())
+    s["areas"] = areas
+    s["flows"] = [{"from": a, "to": b, "people": q} for (a, b), q in sorted(flows.items(), key=lambda f: (-f[1], f[0])) if q >= FEWEST][:8]
+    return {**s, "meta_id": "people", "at": at}
+
+
+def refresh_summary():
+    old = get("META", "people")
+    if old and old["at"] > now() - 3600:
+        return False
+    store.db().put_item(TableName=store.T["META"], Item=store._pack(summarise(store.everyone(), now())))
+    return True

@@ -29,6 +29,7 @@ header .weave{height:8px;background:var(--border)}
 header .bar button{white-space:nowrap;flex:none;background:none;color:inherit;border:1px solid #777b6d;padding:6px 12px;min-height:40px}
 header .note{background:var(--turmeric);color:var(--ink);padding:5px 20px;font-size:.9rem}
 
+a{color:inherit}
 button,.btn{font:500 1rem/1.2 var(--body);color:var(--felt);background:var(--ink);border:0;border-radius:3px;padding:12px 18px;min-height:46px;cursor:pointer}
 button:hover{background:#3b4036} button[disabled]{opacity:.5;cursor:default}
 button.quiet{background:none;color:var(--ink);border:1.5px solid var(--ink)} button.quiet:hover{background:#0001}
@@ -119,6 +120,13 @@ td.n,th.n{text-align:right} details summary{cursor:pointer;font-weight:500;paddi
 .danger{border-top:2px solid var(--ink);padding-top:16px;margin-top:34px!important} .calls{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px} .calls a{background:var(--madder);color:#fff;text-decoration:none;font:600 1.6rem/1 var(--head);padding:11px 14px 9px;border-radius:3px} .calls span{font:400 .95rem var(--body)}
 [lang=hi]{line-height:1.6} [lang=hi] h1,[lang=hi] h2,[lang=hi] h3{line-height:1.25}
 .steps{list-style:none;padding:0;margin-bottom:0}
+
+.one{display:grid;gap:8px} .one+.one{border-top:1px solid var(--line);padding-top:12px;margin-top:4px} .offer.family{border-left:8px solid var(--turmeric)} .offer.family>.tag{justify-self:start}
+.apart{border-left:5px solid var(--madder);padding-left:10px}
+.path{list-style:none;padding:0;margin:0;border-left:5px solid var(--turmeric)} .path li{padding:5px 0 5px 12px}
+.pick{max-height:380px;overflow-y:auto;border-block:1px solid var(--line);margin-top:6px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:24px 36px;margin-top:18px}
+.bars li{display:grid;grid-template-columns:1fr auto;gap:2px 10px;padding:4px 0} .bars i{grid-column:1/-1;grid-row:2;height:10px;background:var(--ink);min-width:2px} .bars li:has(+li){border:0}
 
 @media (max-width:1080px){.desk{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:700px){.maps{grid-template-columns:minmax(0,1fr)} .delhi .hub text{font-size:30px!important} .delhi .hub .pct{font-size:27px!important;transform:translateY(5px)}}

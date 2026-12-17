@@ -44,8 +44,13 @@ def test_one_size_up_never_down_and_own_size_first():
 
 
 def test_what_is_on_the_way_is_not_sent_twice():
-    d = dict(drop("A", 10), incoming={"blanket": 10})
-    assert a.build_plan([hub(blankets=50)], [d])[0] == []
+    d = dict(drop("A", 100), incoming={"blanket": 100})
+    assert a.build_plan([hub(blankets=500)], [d])[0] == []
+
+
+def test_a_small_place_gets_one_volunteer_at_a_time():
+    small, big = dict(drop("A", 10), incoming={"blanket": 2}), dict(drop("B", 100), incoming={"blanket": 2})
+    assert [o["drop_id"] for o in a.build_plan([hub(blankets=500)], [small, big])[0]] == ["B"]
 
 
 def test_moves_only_spare_stock_shared_fairly_from_the_nearest():
@@ -64,3 +69,12 @@ def test_moves_only_spare_stock_shared_fairly_from_the_nearest():
 def test_a_move_on_the_road_is_not_suggested_again():
     hubs, d = [hub("full", 200), hub("b", 0)], drop("B", 60, adults=60, hub="b")
     assert a.suggest(hubs, [d]) and not a.suggest(hubs, [d], {("b", "blanket"): 60})
+
+
+def test_a_small_place_is_finished_in_one_trip_but_not_at_everyones_expense():
+    small, big = drop("S", 8, adults=8), drop("B", 300, adults=300)
+    got = {o["drop_id"]: o["total"] for o in a.build_plan([hub(blankets=100)], [small, big])[0]}
+    assert got == {"S": 8, "B": 92}
+    many = [drop(f"S{i}", 10, adults=10) for i in range(9)]
+    got = {o["drop_id"]: o["total"] for o in a.build_plan([hub(blankets=100)], many + [big])[0]}
+    assert sum(got.values()) == 100 and got["B"] > 50

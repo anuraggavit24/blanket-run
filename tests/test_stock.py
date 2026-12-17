@@ -9,7 +9,14 @@ new = lambda: str(uuid.uuid4())
 
 
 def street(net):
-    return next(o["drop_id"] for o in net.offers_now()[0] if o["hub_id"] == HUB and net.get("DROPS", o["drop_id"])["type"] == "street")
+    return next(o["drop_id"] for o in net.offers_now()[0] if o["hub_id"] == HUB and o["need"] > 60 and net.get("DROPS", o["drop_id"])["type"] == "street")
+
+
+def small(net):
+    """What both phones show first: a small place that one trip covers."""
+    import views
+    me = {"user": "asha"}
+    return next(o for o in sorted(views.volunteer_view(me)["offers"], key=lambda o: -o["urgency"]) if o["need"] <= 10 and o["hub_id"] == HUB)
 
 
 def claim(net, who="asha", drop=SHELTER, limit=10, run=None, vehicle="bike"):
@@ -54,24 +61,65 @@ def books_balance(net):
         assert 0 <= d["covered"] <= people and d["need"]["blanket"] == people - d["covered"]
         for i in ITEMS:
             assert d["incoming"].get(i, 0) == sum(x["qty"] for r in rows if r.get("drop_id") == d["drop_id"]
-                                                  and r["status"] in ("CLAIMED", "PICKED_UP") for x in r["lines"] if x["want"] == i)
+                                                  and r["status"] in ("CLAIMED", "PICKED_UP") and not r["let_go"] for x in r["lines"] if x["want"] == i)
 
 
-def test_two_people_claim_the_same_blankets(net, monkeypatch):
-    """Ravi's claim lands after Asha has read the data but before she writes."""
-    spot, real, raced = street(net), net.db().transact_write_items, []
-    o = next(o for o in net.offers_now()[0] if o["drop_id"] == spot)
+def test_two_people_claim_the_same_small_run_and_only_one_gets_it(net, monkeypatch):
+    """Ravi's claim lands after Asha has read the data but before she writes. Both are on the default bike."""
+    o, real, raced = small(net), net.db().transact_write_items, []
 
     def slow(**kw):
         if not raced:
             raced.append(1)
-            net.claim("ravi", "Ravi", new(), spot, HUB, o["lines"], "tempo")
+            net.claim("ravi", "Ravi", new(), o["drop_id"], HUB, o["lines"], "bike")
         return real(**kw)
     monkeypatch.setattr(net.db(), "transact_write_items", slow)
     with pytest.raises(Problem) as e:
-        net.claim("asha", "Asha", new(), spot, HUB, o["lines"], "tempo")
-    assert e.value.status == 409 and e.value.extra["next_offer"]["drop_id"] != spot
+        net.claim("asha", "Asha", new(), o["drop_id"], HUB, o["lines"], "bike")
+    assert e.value.status == 409 and e.value.extra["next_offer"]["drop_id"] != o["drop_id"]
     assert [r["volunteer"] for r in net.scan("RUNS") if r["kind"] == "run"] == ["ravi"]
+    books_balance(net)
+
+
+def test_ten_volunteers_with_old_screens_are_not_refused(net):
+    """Each claim reshuffles the shares. An older screen gets what is left, not an error."""
+    offers = [o for o in net.offers_now()[0] if o["hub_id"] == HUB and o["total"] >= 5][:10]
+    assert len(offers) == 10
+    got = []
+    for n, o in enumerate(offers):
+        lines, room = [], 40
+        for x in o["lines"]:
+            if room:
+                lines.append({**x, "qty": min(room, x["qty"])}); room -= lines[-1]["qty"]
+        r = net.claim(f"v{n}", "v", new(), o["drop_id"], HUB, lines, "car")
+        assert 0 < r["total"] <= r["asked"]
+        got.append(r["total"] / r["asked"])
+    assert sum(got) / 10 > .8
+    books_balance(net)
+
+
+def test_a_volunteer_who_vanishes_does_not_block_the_place(net, monkeypatch):
+    spot = street(net)
+    r = claim(net, drop=spot)
+    net.handover(HUB, "hub", r["run_id"], full(r))
+    with pytest.raises(Problem):
+        net.write_off("admin", r["run_id"])                              # not overdue yet
+    real = net.now()
+    monkeypatch.setattr(net, "now", lambda: real + 72 * 3600)
+    assert net.let_go_overdue() == 1 and net.let_go_overdue() == 0
+    assert not any(net.get("DROPS", spot)["incoming"].values())
+    assert net.write_off("admin", r["run_id"])["missing"] == r["total"]
+    books_balance(net)
+    claim(net, drop=spot)                                                # freed for another run
+
+
+def test_a_late_delivery_still_counts(net, monkeypatch):
+    r = claim(net, drop=street(net))
+    net.handover(HUB, "hub", r["run_id"], full(r))
+    real = net.now()
+    monkeypatch.setattr(net, "now", lambda: real + 5 * 3600)
+    net.let_go_overdue()
+    net.deliver("asha", r["run_id"], dict(given=full(r), lost=same(r), children=2, adults=80, seniors=3, covered=1, condition="open"))
     books_balance(net)
 
 
@@ -182,6 +230,7 @@ def test_random_night_always_balances(net):
                     condition="sound" if r["drop_type"] in ("shelter", "home") else "open"))
             elif act == 5 and r: net.take_return(r["hub_id"], "h", r["run_id"], some(), some())
             elif act == 6 and r: net.confirm_receipt(r["drop_id"], "s", r["run_id"], some())
+            elif act == 7 and r and rnd.random() < .5: net.let_go_overdue() if rnd.random() < .3 else net.write_off("a", r["run_id"])
             elif act == 7 and r: net.release(r["run_id"], r["volunteer"], "CANCELLED", r["volunteer"])
             elif act == 8: net.washed(rnd.choice(hubs), "h", rnd.choice(list(ITEMS)), rnd.randint(0, 9), rnd.randint(0, 2))
             elif act == 9 and n % 5 == 0:
