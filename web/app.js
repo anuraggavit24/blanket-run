@@ -123,13 +123,28 @@ async function claim(offer) {
     throw e;
   }
 }
-const post = (path, body = {}) => api("POST", path, body);
+// Each thing sent gets a key. If the reply is lost, sending it again uses the same key, so it is never counted twice.
+const sending = {};
+async function post(path, body = {}) {
+  const old = sending[path], mine = sending[path] = old && Date.now() - old.at < 600000 ? old : { key: newId(), at: Date.now() };
+  try {
+    const r = await api("POST", path, { ...body, key: mine.key });
+    delete sending[path];
+    if (r.repeated) setTimeout(() => toast("This had already been saved, so it was not counted twice."), 50);
+    return r;
+  } catch (e) {
+    if (e.status && e.status < 500) delete sending[path];         // a clear no. Otherwise it may have gone through
+    else if (!e.status) e.message = "The connection dropped. Press the same button again. It will not be counted twice.";
+    throw e;
+  }
+}
 const list = (v, prefix, count) => Array.from({ length: count }, (_, i) => v[prefix + i]);
 const ticked = (v, prefix) => Object.keys(v).filter(k => k.startsWith(prefix) && v[k]).map(k => k.slice(prefix.length));
 const said = (text, work) => async (v, f) => { await work(v, f); return text; };
 const FORMS = {
   deliver: async (v, f) => { const c = +f.dataset.lines, r = await post(`/runs/${f.dataset.run}/deliver`, { ...v, given: list(v, "g", c), lost: list(v, "l", c) }); return r.to_return ? `Recorded. Bring ${r.to_return} back.` : "Delivery recorded. Thank you."; },
-  spot: async v => { const d = await post("/spots", v); state.ui.spot = false; state.ui.zone = d.hub_id; return `${d.name} added`; },
+  spot: async v => { const d = await post("/spots", v); state.ui.spot = false; state.ui.zone = d.hub_id; return `${d.shown} added`; },
+  "could-not": async (v, f) => { const r = await post(`/runs/${f.dataset.run}/could-not`, v); return `Thank you for telling us. Bring ${n(r.to_return, "item")} back.`; },
   handover: said("Handover confirmed", (v, f) => post(`/runs/${f.dataset.run}/handover`, { qty: list(v, "q", Object.keys(v).length) })),
   return: said("Return confirmed", (v, f) => post(`/runs/${f.dataset.run}/return`, { unused: list(v, "c", +f.dataset.lines), used: list(v, "w", +f.dataset.lines) })),
   transfer: said("Count confirmed", (v, f) => post(`/hub/received/${f.dataset.run}`, { items: v })),
@@ -163,6 +178,7 @@ const FORMS = {
 const top = () => { draw(); window.scrollTo(0, 0); };
 const tap = (text, work) => b => act(b, async () => { await work(b); return text; });
 const CLICKS = {
+  jump: b => { const el = $(b.dataset.to); if (el.tagName === "DETAILS") el.open = true; el.scrollIntoView({ block: "start" }); el.querySelector("input,select,button")?.focus({ preventScroll: true }); },
   home: () => state.me ? signOut() : refresh(true),
   out: signOut,
   in: b => act(b, () => signIn(b.dataset.user)),

@@ -1,5 +1,6 @@
 """The API. Works out who is asking and what they may do, then calls store.py."""
 import base64
+import hashlib
 import json
 import os
 import re
@@ -47,7 +48,7 @@ def demo_login(body):
 
 # What each field must look like. Checked once here, so nothing further in meets a surprise.
 SHAPES = {str: """id run_id drop_id hub_id item vehicle near type place condition shelter why outcome reason card to name stays size looks usual_spot
-                  contact_name contact_phone family_with user""",
+                  contact_name contact_phone family_with user key""",
           int: "change children adults seniors covered men women free_beds years leave_by clean worn c02 c37 c813 as am al",
           bool: """agreed in_danger id_seen police_told yes same near_hospital new_tonight contact_safe dont_look
                    toilet female_guard lockers parking womens_room"""}
@@ -89,7 +90,7 @@ def read(event):
 
 def only(row, *keys):
     """Send back just these fields. A whole run would give away a private place too early."""
-    return {k: row[k] for k in keys}
+    return {k: row[k] for k in (*keys, "repeated") if k in row}
 
 
 # (method, path pattern, role or roles, action). Role None means no sign-in needed.
@@ -110,6 +111,7 @@ ROUTES = [
         me["user"], me["name"], b.get("run_id"), b.get("drop_id"), b.get("hub_id"), b.get("lines"), b.get("vehicle")), "total", "asked")),
     ("POST", r"/runs/([\w-]+)/cancel", "volunteer", lambda me, b, r: only(store.release(r, me["user"], "CANCELLED", me["user"]), "status")),
     ("POST", r"/runs/([\w-]+)/deliver", "volunteer", lambda me, b, r: only(store.deliver(me["user"], r, b), "to_return")),
+    ("POST", r"/runs/([\w-]+)/could-not", "volunteer", lambda me, b, r: only(store.could_not_deliver(me["user"], r, b.get("why")), "to_return")),
     ("POST", r"/spots", "volunteer", lambda me, b: store.report_spot(me["user"], b)),
     ("POST", r"/beds/said-no", "volunteer", lambda me, b: people.said_no(me, b.get("shelter"), b.get("why"))),
     ("POST", r"/moves/([\w-]+)/turned-away", "volunteer", lambda me, b, m: people.turned_away(me, m)),
@@ -157,6 +159,7 @@ def reply(status, body):
 
 
 def handler(event, context=None):
+    store.REQUEST.set(None)
     try:
         method = event["requestContext"]["http"]["method"]
         path = event["rawPath"].rstrip("/") or "/"
@@ -172,7 +175,14 @@ def handler(event, context=None):
                     raise Problem(f"Only a {' or '.join(allowed)} account can do that.", 403)
             if any(len(part) > 64 for part in found.groups()):
                 raise Problem("Not found.", 404)
-            return reply(200, action(me, read(event), *found.groups()))
+            body = read(event)
+            key = body.pop("key", "")
+            if me and key:
+                if not re.fullmatch(r"[\w-]{8,64}", key):
+                    raise Problem("Refresh and try again.")
+                prints = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+                store.REQUEST.set({"id": f"{me['user']} {path} {key}", "body": prints})
+            return reply(200, action(me, body, *found.groups()))
         raise Problem("Not found.", 404)
     except Problem as p:
         return reply(p.status, {"error": p.message, **p.extra})

@@ -36,7 +36,8 @@ Tonight has fewer women and children than the year because most shelter beds in 
 - **Nothing used goes out unwashed.** Used items wait in washing and cannot be offered until the hub marks them clean.
 - **Women are offered women-only shelters first,** then family shelters if they have children or a partner, then mixed shelters with a separate women's room, most women there first. Never a men's shelter.
 - **A missed arrival is noticed the same night.** If someone with a card does not reach the next shelter, a safety check opens by itself.
-- **Nobody who goes quiet can block help.** A run not recorded within 3 hours stops counting as help on the way. A safety check not finished within 3 hours goes back to other volunteers.
+- **A repeated tap is never counted twice.** Every change carries a key, saved in the same transaction. If the connection drops and a hub adds 50 blankets again, it gets the first answer back.
+- **Nobody who goes quiet can block help.** A run not recorded within 90 minutes stops counting as help on the way, and a late delivery still counts. A volunteer who can't deliver says so in one tap, without guessing a headcount. A safety check not finished within 3 hours goes back to other volunteers.
 - **Families stay together.** Ticking one person ticks their family, children's ages sit on a parent's card, and a shelter is told when part of a family is elsewhere, without being told where.
 - **Every item is accounted for.** Hubs count out, shelters count in, differences are flagged. The app only ever adds ledger lines and has no permission to delete one. (DynamoDB cannot fully stop an overwrite. A locked copy in S3 would.)
 

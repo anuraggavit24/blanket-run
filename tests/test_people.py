@@ -466,3 +466,85 @@ def test_every_field_survives_nonsense(net):
 def test_year_and_tonight_are_kept_apart(net):
     s = net.get("META", "people")
     assert s["men"] + s["women"] == s["here"] and s["year_men"] <= s["cards"] and s["here_children"] <= s["children"]
+
+
+# ---------- the same request, sent twice ----------
+
+KEY = "33333333-0000-4000-8000-000000000001"
+DESK = dict(user="demo-hub", name="Kashmere Gate hub", role="hub", scope=HUB)
+FIFTY = {"item": "blanket", "qty": 50, "used": False, "key": KEY}
+
+
+def ready(net):
+    return net.get("HUBS", HUB)["stock"]["blanket"]
+
+
+def test_a_donation_sent_twice_is_counted_once(net):
+    start = ready(net)
+    first, second = call("POST", "/hub/take-in", DESK, FIFTY), call("POST", "/hub/take-in", DESK, FIFTY)
+    assert first[0] == second[0] == 200 and "repeated" not in first[1] and second[1]["repeated"]
+    assert ready(net) == start + 50
+    call("POST", "/hub/take-in", DESK, {**FIFTY, "key": KEY[:-1] + "2"})         # a real second donation still counts
+    assert ready(net) == start + 100
+
+
+def test_the_reply_was_lost_but_the_donation_was_saved(net, monkeypatch):
+    start, real = ready(net), net.db().transact_write_items
+
+    def saved_then_dropped(**kw):
+        real(**kw)
+        raise ConnectionError("reply lost")
+    with monkeypatch.context() as m:
+        m.setattr(net.db(), "transact_write_items", saved_then_dropped)
+        assert call("POST", "/hub/take-in", DESK, FIFTY)[0] == 500
+    assert call("POST", "/hub/take-in", DESK, FIFTY)[1]["repeated"] and ready(net) == start + 50
+
+
+def test_two_copies_arriving_together_are_counted_once(net, monkeypatch):
+    start, real, raced = ready(net), net.db().transact_write_items, []
+
+    def slow(**kw):
+        if not raced:
+            raced.append(1)
+            import contextvars
+            contextvars.copy_context().run(call, "POST", "/hub/take-in", DESK, FIFTY)
+        return real(**kw)
+    monkeypatch.setattr(net.db(), "transact_write_items", slow)
+    assert call("POST", "/hub/take-in", DESK, FIFTY)[1]["repeated"] and ready(net) == start + 50
+
+
+def test_a_changed_number_with_the_same_key_is_questioned_not_swallowed(net):
+    start = ready(net)
+    call("POST", "/hub/take-in", DESK, FIFTY)
+    assert call("POST", "/hub/take-in", DESK, {**FIFTY, "qty": 60})[0] == 409 and ready(net) == start + 50
+
+
+def test_a_refused_request_can_be_corrected_and_sent_again(net):
+    worn = {"item": "blanket", "clean": 4999, "worn": 0, "key": KEY}
+    assert call("POST", "/hub/washed", DESK, worn)[0] == 400
+    assert call("POST", "/hub/washed", DESK, {**worn, "clean": 1})[0] == 200
+
+
+def test_other_entries_are_safe_to_repeat_too(net):
+    admin = dict(user="demo-admin", name="Meera", role="admin", scope="-")
+    wash = net.get("HUBS", HUB)["wash"]["blanket"]
+    cards = sum(1 for _ in net.everyone())
+    spot = next(d["drop_id"] for d in net.scan("DROPS") if d["type"] == "street")
+    spots = len(net.scan("DROPS"))
+    start = ready(net)
+    for _ in range(2):
+        assert call("POST", "/hub/washed", DESK, {"item": "blanket", "clean": 2, "worn": 1, "key": KEY})[0] == 200
+        assert call("POST", "/admin/adjust", admin, {"hub_id": HUB, "item": "blanket", "change": 5, "why": "recount", "key": KEY})[0] == 200
+        status, made = call("POST", "/people", LANTERN, {"name": "Zoya", "stays": "women", "years": 30, "agreed": True, "key": KEY})
+        assert status == 200 and made["person_id"]
+        assert call("POST", "/spots", ASHA, {"near": spot, "type": "street", "place": "By the wall", "condition": "open", "children": 0, "adults": 4, "seniors": 0, "covered": 0, "key": KEY})[0] == 200
+        assert call("POST", "/moves", LANTERN, {"to": B, "people": [KAMLA], "agreed": True, "key": KEY})[0] == 200
+    assert net.get("HUBS", HUB)["wash"]["blanket"] == wash - 3 and ready(net) == start + 7
+    assert sum(1 for _ in net.everyone()) == cards + 1 and len(net.scan("DROPS")) == spots + 1 and net.get("DROPS", B)["held"] == 1
+    assert "Zoya" not in json.dumps(net.scan("DONE"))
+
+
+def test_one_persons_key_means_nothing_to_another(net):
+    start = ready(net)
+    call("POST", "/hub/take-in", DESK, FIFTY)
+    assert "repeated" not in call("POST", "/hub/take-in", {**DESK, "user": "other"}, FIFTY)[1] and ready(net) == start + 100

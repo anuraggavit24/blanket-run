@@ -106,6 +106,15 @@ Resources:
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: entry_id, AttributeType: S}]
       KeySchema: [{AttributeName: entry_id, KeyType: HASH}]
+  DoneTable:              # requests already handled, kept for a day, so a repeated tap is never counted twice
+    Type: AWS::DynamoDB::Table
+    Properties:
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
+      DeletionProtectionEnabled: !If [RealUse, true, false]
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: done_id, AttributeType: S}]
+      KeySchema: [{AttributeName: done_id, KeyType: HASH}]
+      TimeToLiveSpecification: {AttributeName: delete_after, Enabled: true}
   MetaTable:              # the hourly summary. Totals only
     Type: AWS::DynamoDB::Table
     Properties:
@@ -176,6 +185,7 @@ Resources:
           CHECKS_TABLE: !Ref ChecksTable
           ACCESS_TABLE: !Ref AccessTable
           META_TABLE: !Ref MetaTable
+          DONE_TABLE: !Ref DoneTable
           USER_POOL_ID: !Ref UserPool
           CLIENT_ID: !Ref UserPoolClient
           DEMO_MODE: !Ref DemoMode
@@ -200,6 +210,9 @@ Resources:
             - Effect: Allow
               Action: dynamodb:GetItem
               Resource: !GetAtt MetaTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem]
+              Resource: !GetAtt DoneTable.Arn
             - Effect: Allow
               Action: cognito-idp:AdminInitiateAuth
               Resource: !GetAtt UserPool.Arn
@@ -245,6 +258,7 @@ Resources:
           CHECKS_TABLE: !Ref ChecksTable
           ACCESS_TABLE: !Ref AccessTable
           META_TABLE: !Ref MetaTable
+          DONE_TABLE: !Ref DoneTable
           CLAIM_MINUTES: !Ref ClaimMinutes
           ALERT_TOPIC: !If [HasEmail, !Ref AlertTopic, ""]
       Policies:
@@ -335,3 +349,4 @@ Outputs:
   ChecksTable: {Value: !Ref ChecksTable}
   AccessTable: {Value: !Ref AccessTable}
   MetaTable: {Value: !Ref MetaTable}
+  DoneTable: {Value: !Ref DoneTable}

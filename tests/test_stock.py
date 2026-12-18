@@ -251,3 +251,45 @@ def test_a_second_bike_can_help_a_medium_place(net):
     a, b = claim(net, drop=o["drop_id"]), claim(net, "ravi", drop=o["drop_id"])
     assert a["total"] == 10 and b["total"] >= 5
     books_balance(net)
+
+
+def test_someone_who_cannot_deliver_leaves_the_places_numbers_alone(net):
+    spot = street(net)
+    before = net.get("DROPS", spot)
+    r = claim(net, drop=spot)
+    with pytest.raises(Problem):
+        net.could_not_deliver("asha", r["run_id"], "nobody_there")       # nothing collected yet: cancel instead
+    net.handover(HUB, "hub", r["run_id"], full(r))
+    for who, why in (("ravi", "nobody_there"), ("asha", "bored")):
+        with pytest.raises(Problem):
+            net.could_not_deliver(who, r["run_id"], why)
+    assert net.could_not_deliver("asha", r["run_id"], "nobody_there")["to_return"] == r["total"]; books_balance(net)
+    after = net.get("DROPS", spot)
+    for k in ("children", "adults", "seniors", "covered", "condition", "last_checked", "verified", "need"):
+        assert after[k] == before[k]
+    assert not any(after["incoming"].values())
+    import views
+    assert any("Could not deliver" in f["title"] for f in views.admin_view()["flags"])
+    assert net.take_return(HUB, "hub", r["run_id"], full(r), same(r))["status"] == "CLOSED"; books_balance(net)
+    claim(net, drop=spot)
+
+
+def test_a_shelter_is_not_asked_to_count_what_never_came(net):
+    import views
+    r = claim(net)
+    net.handover(HUB, "hub", r["run_id"], full(r))
+    net.could_not_deliver("asha", r["run_id"], "closed")
+    v = views.shelter_view({"scope": SHELTER})
+    assert not v["to_confirm"] and not v["coming"]
+    net.take_return(HUB, "hub", r["run_id"], same(r), same(r))
+    assert net.get("RUNS", r["run_id"])["status"] == "CLOSED"; books_balance(net)
+
+
+def test_giving_up_late_is_not_taken_off_twice(net, monkeypatch):
+    spot = street(net)
+    r = claim(net, drop=spot)
+    net.handover(HUB, "hub", r["run_id"], full(r))
+    real = net.now()
+    monkeypatch.setattr(net, "now", lambda: real + 91 * 60)
+    assert net.let_go_overdue() == 1
+    net.could_not_deliver("asha", r["run_id"], "own_reason"); books_balance(net)

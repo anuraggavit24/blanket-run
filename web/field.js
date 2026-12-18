@@ -1,5 +1,5 @@
 // The volunteer's pages.
-import { h, n, sum, minsLeft, state, ITEMS, CONDITIONS, items, lineText, options, num, tick } from "./core.js";
+import { h, n, ago, sum, minsLeft, state, ITEMS, CONDITIONS, items, lineText, options, num, tick } from "./core.js";
 import { tabs, OUTCOME, SAID_NO } from "./staff.js";
 import { bedList, partyFields } from "./shelter.js";
 
@@ -56,12 +56,15 @@ function currentRun(r, now) {
     <ol class="steps">${["Collect", "Deliver", "Return spares"].map((t, i) => h`<li class="${i < at ? "done" : i === at ? "on" : ""}">${t}</li>`)}</ol>
     ${at === 0 ? h`<div class="offer"><h3>Go to ${r.hub_name} hub</h3><ul class="plain">${r.lines.map(x => h`<li>${lineText(x)}</li>`)}</ul><p>The hub counts these out and confirms on their screen.</p><p><b>${n(left, "minute")} left.</b> After that someone else can claim them.</p></div>
         <div class="offer"><h3>Then take them to</h3><p class="place">${r.place}</p><p class="small">Only you can see this place. Please do not share it.</p></div><button class="quiet wide" data-do="cancel" data-run="${r.run_id}">Cancel this run</button>`
-    : at === 1 ? h`<div class="offer"><h3>Take them to</h3><p class="place">${r.place}</p>${!indoors && h`<p>One blanket per person, handed over directly. Let people sleep, and do not take photos.</p><p>If someone would like a bed tonight, use <b>Find a bed</b>. It is their choice.</p>`}</div>
-        <div class="offer"><h3>Record the delivery</h3><form data-form="deliver" data-run="${r.run_id}" data-lines="${r.lines.length}">
+    : at === 1 ? h`${now - r.picked_up_at > 3600 || r.let_go ? h`<div class="offer first" role="status"><h3>Did you deliver these?</h3><p>You collected them ${ago(now - r.picked_up_at)}. ${r.let_go ? "Other volunteers can now go to this place, so please tell us." : "Please tell us, so people are not left waiting."}</p>
+        <div class="row"><button class="main" data-do="jump" data-to="#record">Yes, record it</button><button class="quiet" data-do="jump" data-to="#could-not">No, I couldn't</button></div></div>` : ""}<div class="offer"><h3>Take them to</h3><p class="place">${r.place}</p>${!indoors && h`<p>One blanket per person, handed over directly. Let people sleep, and do not take photos.</p><p>If someone would like a bed tonight, use <b>Find a bed</b>. It is their choice.</p>`}</div>
+        <div class="offer" id="record"><h3>Record the delivery</h3><form data-form="deliver" data-run="${r.run_id}" data-lines="${r.lines.length}">
         ${r.lines.map((x, i) => h`<div class="row">${num(`g${i}`, `${ITEMS[x.item]}, delivered`, x.qty, `max="${x.qty}"`)}${num(`l${i}`, "Lost or damaged", 0, `max="${x.qty}"`)}</div>`)}
         ${indoors ? h`<label>Building, as you saw it<select name="condition">${options(["heated", "sound", "damaged"].map(k => [k, CONDITIONS[k]]), r.condition)}</select></label>`
           : h`<p>How many people are here now? Last count: ${r.people.children} under 18, ${r.people.adults} adults, ${r.people.seniors} seniors.</p>${people()}${num("covered", "Had a blanket before you came", 0)}<label>Cover<select name="condition">${options(["roofed", "open"].map(k => [k, CONDITIONS[k]]), r.condition)}</select></label>`}
-        <button class="main">Record delivery</button></form></div>`
+        <button class="main">Record delivery</button></form></div>
+        <details class="offer" id="could-not"><summary>I couldn't deliver, bringing everything back</summary><form data-form="could-not" data-run="${r.run_id}"><label>What happened<select name="why">${options(Object.entries({ nobody_there: "Nobody was there", closed: "Closed, or I could not reach it", unsafe: "It did not feel safe", own_reason: "I could not go" }))}</select></label>
+        <p class="small">That's all right. Someone else can go now. Bring all ${r.total} to ${r.hub_name} hub.</p><button>Bring everything back</button></form></details>`
     : h`<div class="offer"><h3>Bring ${n(r.to_return, "item")} back to ${r.hub_name} hub</h3><p>Your run closes when the hub counts them in.</p></div>`}`;
 }
 

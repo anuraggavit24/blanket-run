@@ -5,6 +5,7 @@ in one DynamoDB transaction that only succeeds if no row changed in between
 (every row has a version number). If something did change, it starts again from
 fresh data. That is what stops two volunteers getting the same blankets.
 """
+import contextvars
 import json
 import os
 import random
@@ -20,10 +21,10 @@ import allocator
 from allocator import ITEMS, people_in
 
 KEY = {"HUBS": "hub_id", "DROPS": "drop_id", "PRIVATE": "drop_id", "RUNS": "run_id", "LEDGER": "entry_id",
-       "PEOPLE": "person_id", "MOVES": "move_id", "CHECKS": "check_id", "ACCESS": "entry_id", "META": "meta_id"}
+       "PEOPLE": "person_id", "MOVES": "move_id", "CHECKS": "check_id", "ACCESS": "entry_id", "META": "meta_id", "DONE": "done_id"}
 T = {n: os.environ.get(f"{n}_TABLE", f"blanket-run-{n.lower()}") for n in KEY}
 CLAIM_MINUTES = int(os.environ.get("CLAIM_MINUTES", "20"))
-OVERDUE_MINUTES = 180
+OVERDUE_MINUTES = 90                                   # then the place is open to other volunteers again
 VEHICLES = {"bike": 10, "car": 40, "tempo": 300}
 RECHECK_HOURS = {"shelter": 24, "home": 24, "street": 12, "transit": 4}
 
@@ -147,14 +148,43 @@ def entry(kind, actor, hub_id, items, change=0, run_id="", drop_id="", note=""):
                              "run_id": run_id, "drop_id": drop_id, "note": note})
 
 
+# The request being handled: {"id": who, what and key; "body": a fingerprint of it}, or None.
+REQUEST = contextvars.ContextVar("request", default=None)
+DONE_DAYS = 1
+
+
+def already_done(request):
+    """The answer given last time, if this exact request already went through."""
+    row = get("DONE", request["id"])
+    if not row:
+        return None
+    if row["body"] != request["body"]:
+        raise Problem("Your earlier entry already went through. Check the numbers before adding more.", 409)
+    return {**json.loads(row["result"]), "repeated": True}
+
+
 def atomic(build, tries=8):
-    """build() returns (writes, result). Retried from the top if another change got in first."""
+    """build() returns (writes, result). Retried from the top if another change got in first.
+
+    If the request carries a key, a note that it is done goes in with the same transaction. A second copy
+    of it, after a lost reply or a double tap, finds the note and gets the first answer back.
+    """
+    request = REQUEST.get()
     for attempt in range(tries):
+        if request:
+            before = already_done(request)
+            if before:
+                return before
         writes, result = build()
         if not writes:
             return result
+        if request:                                    # names are left out of the note
+            kept = {k: v for k, v in result.items() if k != "name"} if isinstance(result, dict) else {}
+            writes = writes + [create("DONE", {"done_id": request["id"], "body": request["body"], "result": json.dumps(kept),
+                                               "delete_after": now() + DONE_DAYS * 86400})]
         try:
             db().transact_write_items(TransactItems=writes)
+            REQUEST.set(None)                          # one note for each request
             return result
         except ClientError as e:
             code = e.response["Error"]["Code"]
@@ -414,6 +444,31 @@ def deliver(volunteer, run_id, body):
     return atomic(build)
 
 
+COULD_NOT = {"nobody_there": "nobody was there", "closed": "it was closed or could not be reached", "unsafe": "it did not feel safe", "own_reason": "the volunteer could not go"}
+
+
+def could_not_deliver(volunteer, run_id, why):
+    """Everything is coming back. Nothing is recorded about a place the volunteer may never have reached."""
+    if why not in COULD_NOT:
+        raise Problem("Choose what happened.")
+
+    def build():
+        run = a_run(run_id)
+        if run["volunteer"] != volunteer:
+            raise Problem("That is not your run.", 403)
+        if run["status"] != "PICKED_UP":
+            raise Problem("You can use this only while you are carrying the items.", 409)
+        drop = get("DROPS", run["drop_id"])
+        for x in run["lines"]:
+            x.update(given=0, lost=0, back=x["qty"])
+            if drop and not run["let_go"]:
+                drop["incoming"][x["want"]] -= x["qty"]
+        run.update(status="DELIVERED", undelivered=why, delivered_at=now(), to_return=run["total"], received=0)   # nothing for the shelter to count
+        return [save("RUNS", run), entry("NOT_DELIVERED", volunteer, run["hub_id"], totals(run["lines"]), 0, run_id, run["drop_id"], COULD_NOT[why])] + (
+            [save("DROPS", drop)] if drop else []), run
+    return atomic(build)
+
+
 def apply_gift(drop, want, qty):
     """qty more (or fewer, if negative) of something has reached this place."""
     add(drop["given"], want, qty)
@@ -438,10 +493,8 @@ def report_spot(volunteer, body):
             "hub_id": near["hub_id"], "lat": near["lat"], "lng": near["lng"], "condition": condition,
             "verified": False, "need": {}, "incoming": {}, "given": {}, "last_checked": now()}
     set_people(drop, *people)
-    db().transact_write_items(TransactItems=[
-        create("DROPS", drop),
-        create("PRIVATE", {"drop_id": drop_id, "place": place, "contact": "", "reported_by": volunteer})])
-    return {"name": drop["name"], "hub_id": drop["hub_id"]}
+    return atomic(lambda: ([create("DROPS", drop), create("PRIVATE", {"drop_id": drop_id, "place": place, "contact": "", "reported_by": volunteer})],
+                           {"shown": drop["name"], "hub_id": drop["hub_id"]}))
 
 
 # ---------- hub ----------
@@ -666,6 +719,8 @@ def find_flags(hubs, drops, runs, ledger):
             flag("high", f"{r['missing']} not returned to the hub", who)
         if r["lost"]:
             flag("check", f"{r['lost']} reported lost or damaged", who)
+        if r.get("undelivered") in ("nobody_there", "closed", "unsafe") and r["delivered_at"] > now() - 86400:
+            flag("check", f"Could not deliver to {r['drop_name']}", f"{r['volunteer_name']} said {COULD_NOT[r['undelivered']]}. It is open to others again, so check before someone else goes.")
         if r["status"] == "PICKED_UP" and r["picked_up_at"] < now() - OVERDUE_MINUTES * 60:
             flag("check", "Run is overdue", f"{who}. {r['total']} items still out. The place is open to other volunteers again.")
     for d in drops:
