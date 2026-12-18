@@ -548,3 +548,20 @@ def test_one_persons_key_means_nothing_to_another(net):
     start = ready(net)
     call("POST", "/hub/take-in", DESK, FIFTY)
     assert "repeated" not in call("POST", "/hub/take-in", {**DESK, "user": "other"}, FIFTY)[1] and ready(net) == start + 100
+
+
+def test_trips_keep_private_places_private_until_pickup(net):
+    hidden = {d["drop_id"]: (d["name"], net.get("PRIVATE", d["drop_id"])["place"]) for d in net.scan("DROPS") if d.get("shelter_for") == "women" or d["type"] == "home"}
+    offer = next(o for o in net.offers_now()[0] if o["drop_id"] in hidden and o["total"] == o["need"] <= 40)
+    name, place = hidden[offer["drop_id"]]
+    ask = {"hub_id": offer["hub_id"], "places": [offer["drop_id"]], "vehicle": "car", "key": KEY}
+    plan = call("POST", "/trips/plan", ASHA, ask)
+    assert plan[0] == 200 and plan[1]["stops"][0]["at"] is None
+    first, again = call("POST", "/trips", ASHA, ask), call("POST", "/trips", ASHA, ask)
+    assert first[0] == again[0] == 200 and again[1]["repeated"]
+    seen = call("GET", "/volunteer", ASHA)
+    for x in (plan, first, seen):
+        assert name not in json.dumps(x) and place not in json.dumps(x)
+    trip_id = seen[1]["trip"][0]["trip_id"]
+    assert call("POST", f"/trips/{trip_id}/handover", {**DESK, "scope": offer["hub_id"]})[0] == 200
+    assert place in json.dumps(call("GET", "/volunteer", ASHA))

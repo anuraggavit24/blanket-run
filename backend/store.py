@@ -126,11 +126,20 @@ def save(table, item):
                     "ExpressionAttributeValues": {":v": {"N": str(old)}}}}
 
 
-def unlock(volunteer, run_id):
-    """Let the volunteer take another run."""
-    return {"Delete": {"TableName": T["RUNS"], "Key": {"run_id": {"S": f"ACTIVE#{volunteer}"}},
-                       "ConditionExpression": "active_run = :r",
-                       "ExpressionAttributeValues": {":r": {"S": run_id}}}}
+def unlock(volunteer, *run_ids):
+    """These runs are finished with. Once none are left open, the volunteer can claim again."""
+    lock = get("RUNS", f"ACTIVE#{volunteer}")
+    if not lock or not set(run_ids) & set(lock["open"]):
+        return []
+    lock["open"] = [i for i in lock["open"] if i not in run_ids]
+    if lock["open"]:
+        return [save("RUNS", lock)]
+    return [{"Delete": {"TableName": T["RUNS"], "Key": {"run_id": {"S": lock["run_id"]}}, "ConditionExpression": "version = :v",
+                        "ExpressionAttributeValues": {":v": {"N": str(lock["version"])}}}}]
+
+
+def locked(volunteer, run_ids):
+    return create("RUNS", {"run_id": f"ACTIVE#{volunteer}", "kind": "lock", "open": list(run_ids), "all": list(run_ids)})
 
 
 def stamp():
@@ -280,6 +289,15 @@ def known_as(drop):
 
 # ---------- volunteer ----------
 
+def new_run(run_id, volunteer, name, vehicle, hub, drop, lines, asked, **trip):
+    return {"run_id": run_id, "kind": "run", "volunteer": volunteer, "volunteer_name": name, "vehicle": vehicle,
+            "hub_id": hub["hub_id"], "hub_name": hub["name"], "drop_id": drop["drop_id"], "drop_name": drop["name"],
+            "drop_type": drop["type"], "lines": lines, "total": sum(x["qty"] for x in lines), "asked": asked,
+            "private": known_as(drop) != drop["name"], "shown_as": known_as(drop), "let_go": False, "status": "CLAIMED",
+            "claimed_at": now(), "expires_at": now() + CLAIM_MINUTES * 60, "to_return": 0, "missing": 0, "lost": 0,
+            "allow": OVERDUE_MINUTES, "trip_id": "", "stop": 1, "stops": 1, **trip}
+
+
 def claim(volunteer, name, run_id, drop_id, hub_id, lines, vehicle):
     if vehicle not in VEHICLES:
         raise Problem("Choose how you are travelling.")
@@ -321,14 +339,114 @@ def claim(volunteer, name, run_id, drop_id, hub_id, lines, vehicle):
         for x in take:
             hub["stock"][x["item"]] -= x["qty"]
             add(drop["incoming"], x["want"], x["qty"])
-        run = {"run_id": run_id, "kind": "run", "volunteer": volunteer, "volunteer_name": name, "vehicle": vehicle,
-               "hub_id": hub_id, "hub_name": hub["name"], "drop_id": drop_id, "drop_name": drop["name"],
-               "drop_type": drop["type"], "lines": take, "total": sum(x["qty"] for x in take), "asked": total,
-               "private": known_as(drop) != drop["name"], "shown_as": known_as(drop), "let_go": False, "status": "CLAIMED",
-               "claimed_at": now(), "expires_at": now() + CLAIM_MINUTES * 60, "to_return": 0, "missing": 0, "lost": 0}
+        run = new_run(run_id, volunteer, name, vehicle, hub, drop, take, total)
         return [save("HUBS", hub), save("DROPS", drop), create("RUNS", run),
-                create("RUNS", {"run_id": f"ACTIVE#{volunteer}", "kind": "lock", "active_run": run_id}),
+                locked(volunteer, [run_id]),
                 entry("RESERVED", volunteer, hub_id, totals(take), -1, run_id, drop_id)], run
+    return atomic(build)
+
+
+# ---------- one trip, several small places ----------
+# A trip is only a bundle: each stop is a run of its own, so counting, returns and time limits work as they always did.
+
+def _trip(hub_id, drop_ids, vehicle):
+    """The places still free that this vehicle can finish, best order first."""
+    if vehicle not in VEHICLES:
+        raise Problem("Choose how you are travelling.")
+    if not isinstance(drop_ids, list) or len(drop_ids) > allocator.MAX_STOPS or len(set(drop_ids)) != len(drop_ids):
+        raise Problem(f"Choose up to {allocator.MAX_STOPS} different places.")
+    offers, hubs, drops = offers_now()
+    places, room = {d["drop_id"]: d for d in drops}, VEHICLES[vehicle]
+    if not drop_ids:                                   # no list: suggest one
+        if hub_id:
+            must("HUBS", hub_id, "hub")
+        plans = [(h, allocator.plan_trip(h, [o for o in offers if o["hub_id"] == h["hub_id"]], places, room))
+                 for h in hubs if not hub_id or h["hub_id"] == hub_id]
+        hub, chosen = max(plans, key=lambda p: (sum(o["total"] for o in p[1]), p[0]["hub_id"]))
+    else:
+        hub = next((h for h in hubs if h["hub_id"] == hub_id), None)
+        if not hub:
+            raise Problem("Choose a hub.")
+        by_id, chosen = {o["drop_id"]: o for o in offers if o["hub_id"] == hub_id and o["total"] == o["need"]}, []
+        for i in drop_ids:
+            if i in by_id and by_id[i]["total"] <= room:
+                chosen.append(by_id[i])
+                room -= by_id[i]["total"]
+    order, length = allocator.route(hub, [places[o["drop_id"]] for o in chosen])
+    by_id = {o["drop_id"]: o for o in chosen}
+    return hub, [(d, by_id[d["drop_id"]]) for d in order], length, drops, hubs
+
+
+def preview_trip(hub_id, drop_ids, vehicle):
+    hub, stops, length, drops, hubs = _trip(hub_id, drop_ids, vehicle)
+    return {"hub_id": hub["hub_id"], "hub_name": hub["name"], "hub_at": [hub["lat"], hub["lng"]], "vehicle": vehicle, "km": round(length, 1),
+            "apart_km": round(sum(2 * allocator.km(hub, d) for d, _ in stops), 1), "gone": max(0, len(drop_ids) - len(stops)),
+            "stops": [{**public_offer(o, drops, hubs), "at": None if known_as(d) != d["name"] else [d["lat"], d["lng"]]} for d, o in stops]}
+
+
+def claim_trip(volunteer, name, hub_id, drop_ids, vehicle):
+    """Every stop in one transaction. A place someone else has just taken is left out."""
+    if not drop_ids:
+        raise Problem("Choose at least one place.")
+    trip_id = str(uuid.uuid4())
+
+    def build():
+        if get("RUNS", f"ACTIVE#{volunteer}"):
+            raise Problem("Finish your current run before you claim another.", 409)
+        hub, stops, length, _, _ = _trip(hub_id, drop_ids, vehicle)
+        if not stops:
+            raise Problem("Someone else claimed these places first. Plan a new trip.", 409)
+        writes, ids = [], []
+        # 30 more minutes for each extra stop before a place is offered to others again.
+        extra = {"trip_id": trip_id, "stops": len(stops), "trip_km": round(length, 1), "allow": OVERDUE_MINUTES + 30 * (len(stops) - 1)}
+        for n, (drop, o) in enumerate(stops, 1):
+            for x in o["lines"]:
+                hub["stock"][x["item"]] -= x["qty"]
+                add(drop["incoming"], x["want"], x["qty"])
+            run = new_run(str(uuid.uuid4()), volunteer, name, vehicle, hub, drop, o["lines"], o["total"], stop=n, **extra)
+            ids.append(run["run_id"])
+            writes += [save("DROPS", drop), create("RUNS", run), entry("RESERVED", volunteer, hub_id, totals(o["lines"]), -1, run["run_id"], drop["drop_id"])]
+        return [save("HUBS", hub), locked(volunteer, ids)] + writes, {"stops": len(stops), "gone": len(drop_ids) - len(stops),
+                                                                      "total": sum(o["total"] for _, o in stops)}
+    return atomic(build)
+
+
+def _waiting(trip_id, test):
+    runs = [a_run(r["run_id"]) for r in scan("RUNS") if trip_id and r.get("trip_id") == trip_id and r["status"] == "CLAIMED"]
+    if not runs or not all(map(test, runs)):
+        raise Problem("No stops of that trip are waiting for pickup.", 409)
+    return sorted(runs, key=lambda r: r["stop"])
+
+
+def cancel_trip(volunteer, trip_id):
+    """Before pickup: every stop still waiting goes back at once."""
+    def build():
+        runs = _waiting(trip_id, lambda r: r["volunteer"] == volunteer)
+        hub, writes = get("HUBS", runs[0]["hub_id"]), []
+        for run in runs:
+            drop = get("DROPS", run["drop_id"])
+            for x in run["lines"]:
+                hub["stock"][x["item"]] += x["qty"]
+                if drop:
+                    drop["incoming"][x["want"]] -= x["qty"]
+            run["status"] = "CANCELLED"
+            writes += [save("RUNS", run), entry("RELEASED", volunteer, hub["hub_id"], totals(run["lines"]), 1, run["run_id"], run["drop_id"], "cancelled")]
+            if drop:
+                writes.append(save("DROPS", drop))
+        return [save("HUBS", hub), *unlock(volunteer, *[r["run_id"] for r in runs])] + writes, {"stops": len(runs)}
+    return atomic(build)
+
+
+def hand_over_trip(hub_id, actor, trip_id):
+    """Every bag is packed and the counts are right. If one is short, hand over the stops one by one instead."""
+    def build():
+        runs, writes = _waiting(trip_id, lambda r: r["hub_id"] == hub_id), []
+        if any(r["expires_at"] <= now() for r in runs):
+            raise Problem("This claim ran out of time. Ask the volunteer to claim again.", 409)
+        for run in runs:
+            run.update(status="PICKED_UP", picked_up_at=now())
+            writes += [save("RUNS", run), entry("PICKED_UP", actor, hub_id, totals(run["lines"]), 0, run["run_id"], run["drop_id"])]
+        return writes, {"stops": len(runs)}
     return atomic(build)
 
 
@@ -350,7 +468,7 @@ def release(run_id, actor, status, only_volunteer=None):
             if drop:                                   # the stock goes back even if the place is gone
                 drop["incoming"][x["want"]] -= x["qty"]
         run["status"] = status
-        return [save("HUBS", hub), save("RUNS", run), unlock(run["volunteer"], run_id)] + ([save("DROPS", drop)] if drop else []) + [
+        return [save("HUBS", hub), save("RUNS", run), *unlock(run["volunteer"], run_id)] + ([save("DROPS", drop)] if drop else []) + [
                 entry("RELEASED", actor, run["hub_id"], totals(run["lines"]), 1, run_id, run["drop_id"], status.lower())], run
     return atomic(build)
 
@@ -373,7 +491,7 @@ def let_go_overdue():
             run["let_go"] = True
             return [save("RUNS", run)] + ([save("DROPS", drop)] if drop else []), True
         return atomic(build)
-    due = [r for r in scan("RUNS") if r.get("status") == "PICKED_UP" and not r["let_go"] and r["picked_up_at"] < now() - OVERDUE_MINUTES * 60]
+    due = [r for r in scan("RUNS") if r.get("status") == "PICKED_UP" and not r["let_go"] and r["picked_up_at"] < now() - r["allow"] * 60]
     return each(due, let_go, "let go of overdue run")
 
 
@@ -391,7 +509,7 @@ def write_off(actor, run_id):
                 x.update(given=0, lost=0, back=x["qty"])
         run.update(missing=sum(lost.values()), returned=0, to_return=sum(lost.values()), written_off=True,
                    status="DELIVERED" if unreturned and run["drop_type"] in ("shelter", "home") and "received" not in run else "CLOSED")
-        return [save("RUNS", run), unlock(run["volunteer"], run_id),
+        return [save("RUNS", run), *unlock(run["volunteer"], run_id),
                 entry("MISSING", actor, run["hub_id"], lost, 0, run_id, run["drop_id"], "written off by admin")], run
     return atomic(build)
 
@@ -439,7 +557,7 @@ def deliver(volunteer, run_id, body):
         if gone:
             writes.append(entry("LOST", volunteer, run["hub_id"], totals(lines, "lost"), 0, run_id, run["drop_id"]))
         if not back:
-            writes.append(unlock(volunteer, run_id))
+            writes += unlock(volunteer, run_id)
         return writes, run
     return atomic(build)
 
@@ -551,7 +669,7 @@ def take_return(hub_id, actor, run_id, unused, used):
         run.update(returned=sum(back.values()), missing=sum(gone.values()))
         if run["drop_type"] not in ("shelter", "home") or "received" in run:
             run["status"] = "CLOSED"
-        writes = [save("HUBS", hub), save("RUNS", run), unlock(run["volunteer"], run_id),
+        writes = [save("HUBS", hub), save("RUNS", run), *unlock(run["volunteer"], run_id),
                   entry("RETURNED", actor, hub_id, back, 1, run_id, run["drop_id"])]
         if run["missing"]:
             writes.append(entry("MISSING", actor, hub_id, gone, 0, run_id, run["drop_id"]))
@@ -721,7 +839,7 @@ def find_flags(hubs, drops, runs, ledger):
             flag("check", f"{r['lost']} reported lost or damaged", who)
         if r.get("undelivered") in ("nobody_there", "closed", "unsafe") and r["delivered_at"] > now() - 86400:
             flag("check", f"Could not deliver to {r['drop_name']}", f"{r['volunteer_name']} said {COULD_NOT[r['undelivered']]}. It is open to others again, so check before someone else goes.")
-        if r["status"] == "PICKED_UP" and r["picked_up_at"] < now() - OVERDUE_MINUTES * 60:
+        if r["status"] == "PICKED_UP" and r["picked_up_at"] < now() - r["allow"] * 60:
             flag("check", "Run is overdue", f"{who}. {r['total']} items still out. The place is open to other volunteers again.")
     for d in drops:
         people, given = people_in(d), d["given"].get("blanket", 0)

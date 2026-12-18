@@ -55,7 +55,7 @@ export function admin() {
     <section class="block"><h2>Safety checks</h2><p><b>${d.checks.open}</b> open, <b>${d.checks.safe}</b> ended with the person safe, <b>${d.checks.police}</b> reported to the police.</p>
       <p class="small soft">Names are never shown to admins.</p>${d.access.length ? h`<details><summary>Who opened which card</summary><ul>${d.access.map(a => h`<li class="small">${a.actor.replace("demo-", "")} opened ${a.person_id}, ${a.why}, ${ago(now - a.at)}</li>`)}</ul></details>` : ""}</section></div>
   <section class="block"><h2>Runs in progress</h2>${d.runs.length ? h`<div class="scroll"><table><tr><th>Volunteer</th><th>From</th><th>To</th><th class="n">Items</th><th>Status</th></tr>
-    ${d.runs.map(r => h`<tr><td>${r.volunteer_name}, by ${r.vehicle}</td><td>${r.hub_name}</td><td>${r.drop_name}</td><td class="n">${r.total}</td><td>${r.status === "CLAIMED" ? `Claimed, ${minsLeft(r.expires_at, now)} min left to collect`
+    ${d.runs.map(r => h`<tr><td>${r.volunteer_name}, by ${r.vehicle}</td><td>${r.hub_name}</td><td>${r.drop_name}${r.trip_id ? ` (stop ${r.stop} of ${r.stops})` : ""}</td><td class="n">${r.total}</td><td>${r.status === "CLAIMED" ? `Claimed, ${minsLeft(r.expires_at, now)} min left to collect`
       : r.let_go ? h`Overdue, collected ${ago(now - r.picked_up_at)} <button class="link" data-do="write-off" data-run="${r.run_id}">Write off ${r.total} items</button>` : r.status === "PICKED_UP" ? `Collected ${ago(now - r.picked_up_at)}` : r.to_return && !("returned" in r) ? h`${r.undelivered ? "Not delivered, " : ""}${r.to_return} due back at the hub <button class="link" data-do="write-off" data-run="${r.run_id}">Write off</button>` : "Waiting for the shelter's count"}</td></tr>`)}</table></div>` : h`<p>No one is out right now.</p>`}</section>
   <section class="block"><h2>Ledger</h2><p class="soft">Lines are only ever added, including corrections.</p><div class="scroll"><table><tr><th>When</th><th>What</th><th>Items</th><th>Hub</th><th>By</th><th>Note</th></tr>
     ${d.ledger.slice(0, 12).map(e => h`<tr><td>${ago(now - e.at)}</td><td>${WHAT[e.kind]}</td><td>${items(e.items)}</td><td>${name[e.hub_id]}</td><td>${e.actor.replace("demo-", "")}</td><td>${e.note}</td></tr>`)}</table></div>
@@ -68,6 +68,16 @@ export { tabs };
 
 const perLine = (lines, prefix, label, value, max) => lines.map((x, i) => num(`${prefix}${i}`, `${ITEMS[x.item]}${label}`, value(x), `max="${max(x)}"`));
 
+function bags(pickups, now) {                              // a trip: one bag for each stop
+  const trips = {};
+  for (const r of pickups) if (r.trip_id) (trips[r.trip_id] ||= []).push(r);
+  return Object.values(trips).map(stops => { stops.sort((a, b) => a.stop - b.stop); const r = stops[0];
+    return h`<li class="offer"><div><h3>${r.volunteer_name}, ${n(stops.length, "stop")}</h3><p>By ${r.vehicle}. ${n(minsLeft(r.expires_at, now), "minute")} left. Pack one bag for each stop and write its number on it.</p></div>
+      <ol class="stops">${stops.map(s => h`<li data-n="${s.stop}"><div><b>${s.drop_name}</b><p class="small">${items(s.lines.reduce((b, x) => ({ ...b, [x.item]: (b[x.item] || 0) + x.qty }), {}))}</p></div><b class="num">${s.total}</b></li>`)}</ol>
+      <button class="main" data-do="trip-handover" data-id="${r.trip_id}">All ${sum(stops, s => s.total)} counted, hand over</button>
+      <details><summary>A bag is short</summary><p class="small">Hand the stops over one by one, with what you really have.</p>${stops.map(s => h`<form data-form="handover" data-run="${s.run_id}"><h3>Stop ${s.stop}, ${s.drop_name}</h3><div class="row">${perLine(s.lines, "q", "", y => y.qty, y => y.qty)}</div><button>Hand over stop ${s.stop}</button></form>`)}</details></li>`; });
+}
+
 export function hub() {
   const { hub: x, hubs, pickups, out, returns, arriving, sending, now } = state.data, { ui } = state, tab = ui.tab || "counter";
   const top = tabs([["counter", "Counter"], ["map", "Map of hubs"]], tab);
@@ -77,7 +87,7 @@ export function hub() {
   }
   const wash = Object.entries(x.items).filter(([, i]) => i.wash);
   return h`${top}<div class="phone"><h1>${x.name} hub</h1>
-    <section><h2>Hand over</h2>${pickups.length ? h`<ul class="stack">${pickups.map(r => h`<li class="offer"><div><h3>${r.volunteer_name}</h3><p>For ${r.drop_name}, by ${r.vehicle}. ${n(minsLeft(r.expires_at, now), "minute")} left.</p></div>
+    <section><h2>Hand over</h2>${pickups.length ? h`<ul class="stack">${bags(pickups, now)}${pickups.filter(r => !r.trip_id).map(r => h`<li class="offer"><div><h3>${r.volunteer_name}</h3><p>For ${r.drop_name}, by ${r.vehicle}. ${n(minsLeft(r.expires_at, now), "minute")} left.</p></div>
       <form data-form="handover" data-run="${r.run_id}"><div class="row">${perLine(r.lines, "q", "", y => y.qty, y => y.qty)}</div><button class="main">Confirm handover</button></form></li>`)}</ul>` : h`<p>No one is waiting. Claims for this hub appear here.</p>`}</section>
     ${returns.length ? h`<section><h2>Count back in</h2><ul class="stack">${returns.map(r => h`<li class="offer"><div><h3>${r.volunteer_name}</h3><p>${n(r.to_return, "item")} due back from ${r.drop_name}. Anything used goes to washing, not back on the shelf.</p></div>
       <form data-form="return" data-run="${r.run_id}" data-lines="${r.lines.length}">${r.lines.map((y, i) => y.back ? h`<div class="row">${num(`c${i}`, `${ITEMS[y.item]}, unused`, y.back, `max="${y.back}"`)}${num(`w${i}`, "Used or dirty", 0, `max="${y.back}"`)}</div>` : h`<input type="hidden" name="c${i}" value="0" data-n><input type="hidden" name="w${i}" value="0" data-n>`)}<button class="main">Confirm return</button></form></li>`)}</ul></section>` : ""}

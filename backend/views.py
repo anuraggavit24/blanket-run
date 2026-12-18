@@ -98,14 +98,21 @@ def volunteer_view(me):
            # Nothing here says who a check is about.
            "checks": [{"check_id": c["check_id"], "hub": hub_names[c["hub_id"]], "status": c["status"]} for c in checks
                       if c["status"] == "ASKED" or (c["volunteer"] == me["user"] and c["status"] in ("ACCEPTED", "BRIEFED"))]}
-    run = get("RUNS", lock["active_run"]) if lock else None
-    if run:
-        drop = next(d for d in drops if d["drop_id"] == run["drop_id"])
+    def stop(run):
+        drop = next((d for d in drops if d["drop_id"] == run["drop_id"]), None) or {"children": 0, "adults": 0, "seniors": 0, "covered": 0, "condition": "open"}
         place = get("PRIVATE", run["drop_id"]) or {}
         wait = run["private"] and run["status"] == "CLAIMED"       # named only once the items are in their hands
-        out["run"] = {**run, "drop_name": run["shown_as"] if wait else run["drop_name"],
-                      "place": "The hub gives you the address when you collect" if wait else place.get("place", ""),
-                      "people": {k: drop[k] for k in ("children", "adults", "seniors", "covered")}, "condition": drop["condition"]}
+        return {**run, "drop_name": run["shown_as"] if wait else run["drop_name"], "open": run["run_id"] in lock["open"],
+                "place": "The hub gives you the address when you collect" if wait else place.get("place", ""),
+                "at": [drop["lat"], drop["lng"]] if "lat" in drop and not wait else None,
+                "people": {k: drop[k] for k in ("children", "adults", "seniors", "covered")}, "condition": drop["condition"]}
+    if lock:
+        mine = sorted(map(stop, filter(None, (get("RUNS", i) for i in lock["all"]))), key=lambda r: r["stop"])
+        todo = [r for r in mine if r["open"]]                          # collect, then deliver in order, then take back
+        out["run"] = min(todo, key=lambda r: (("CLAIMED", "PICKED_UP", "DELIVERED").index(r["status"]), r["stop"]), default=None)
+        out["trip"] = mine if out["run"] and out["run"]["trip_id"] else []
+        if out["trip"]:
+            out["hub_at"] = next([h["lat"], h["lng"]] for h in hubs if h["hub_id"] == out["run"]["hub_id"])
     else:                                              # per hub: the biggest needs, and the most urgent places one trip can finish
         chosen = {}
         for small, order in ((False, offers), (True, sorted(offers, key=lambda o: (-o["urgency"], -o["score"], o["drop_id"])))):
@@ -125,7 +132,7 @@ def hub_view(hub_id):
     runs = sorted((r for r in rows if r["kind"] == "run" and r["hub_id"] == hub_id), key=lambda r: r["claimed_at"])
 
     def pick(status, test=lambda r: True):
-        return [{k: r[k] for k in ("run_id", "volunteer_name", "drop_name", "lines", "total", "expires_at", "to_return", "vehicle")}
+        return [{k: r[k] for k in ("run_id", "volunteer_name", "drop_name", "lines", "total", "expires_at", "to_return", "vehicle", "trip_id", "stop", "stops")}
                 for r in runs if r["status"] == status and test(r)]
     _, _, stock = all_hubs()
     moving = [t for t in store.transfers(rows) if t["status"] == "MOVING"]

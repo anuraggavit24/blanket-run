@@ -36,8 +36,9 @@ Tonight has fewer women and children than the year because most shelter beds in 
 - **Nothing used goes out unwashed.** Used items wait in washing and cannot be offered until the hub marks them clean.
 - **Women are offered women-only shelters first,** then family shelters if they have children or a partner, then mixed shelters with a separate women's room, most women there first. Never a men's shelter.
 - **A missed arrival is noticed the same night.** If someone with a card does not reach the next shelter, a safety check opens by itself.
+- **One trip can serve five small places.** The app picks places near each other that a vehicle can finish, tries every order (at most 120) and takes the shortest. The whole trip is claimed in one transaction, but each stop is still counted on its own. Distances are straight lines, not roads.
 - **A repeated tap is never counted twice.** Every change carries a key, saved in the same transaction. If the connection drops and a hub adds 50 blankets again, it gets the first answer back.
-- **Nobody who goes quiet can block help.** A run not recorded within 90 minutes stops counting as help on the way, and a late delivery still counts. A volunteer who can't deliver says so in one tap, without guessing a headcount. A safety check not finished within 3 hours goes back to other volunteers.
+- **Nobody who goes quiet can block help.** A run not recorded within 90 minutes (30 more for each extra stop) stops counting as help on the way, and a late delivery still counts. A volunteer who can't deliver says so in one tap, without guessing a headcount. A safety check not finished within 3 hours goes back to other volunteers.
 - **Families stay together.** Ticking one person ticks their family, children's ages sit on a parent's card, and a shelter is told when part of a family is elsewhere, without being told where.
 - **Every item is accounted for.** Hubs count out, shelters count in, differences are flagged. The app only ever adds ledger lines and has no permission to delete one. (DynamoDB cannot fully stop an overwrite. A locked copy in S3 would.)
 
@@ -125,9 +126,10 @@ Then delete the `blanket-run` app in the Amplify console.
 
 1. **Admin:** the map opens on Azadpur, the emptiest hub. Approve a tempo. Say out loud that the 45,000 people are simulated.
 2. **Two phones, Asha and Ravi:** both stay on Bike, then tap Claim on the top run under "Small places" together. Only one gets it. (By tempo the top run is big enough for both.)
-3. **Full shelter:** tick Kanta, find a bed. Women-only shelters come first. Tick Geeta, and her husband is ticked too, so they are offered family shelters.
-4. **Shelter with beds:** say yes, then save the arrival **without** ticking her.
-5. **Safety person:** the check is already there. Open the card, see that the admin only ever sees a card number.
+3. **Asha again:** choose Kashmere Gate and Car, then "Plan a trip for me". One trip covers several places, and the page shows the distance saved. Claim it and hand it over from the hub.
+4. **Full shelter:** tick Kanta, find a bed. Women-only shelters come first. Tick Geeta, and her husband is ticked too, so they are offered family shelters.
+5. **Shelter with beds:** say yes, then save the arrival **without** ticking her.
+6. **Safety person:** the check is already there. Open the card, see that the admin only ever sees a card number.
 
 ## Before real use
 
@@ -144,7 +146,7 @@ Then delete the `blanket-run` app in the Amplify console.
 
 ## What's next
 
-Returning spare stock at the end of winter, a map for real roads, food and ID help, and other cities.
+Returning spare stock at the end of winter, real road distances for trips, food and ID help, and other cities.
 
 ## Credits
 

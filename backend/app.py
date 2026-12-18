@@ -54,8 +54,8 @@ SHAPES = {str: """id run_id drop_id hub_id item vehicle near type place conditio
                    toilet female_guard lockers parking womens_room"""}
 SHAPES = {field: (kind,) for kind, fields in SHAPES.items() for field in fields.split()}
 SHAPES.update(qty=(int, list), used=(bool, list), given=(list,), lost=(list,), unused=(list,), received=(list,), child_ages=(list,),
-              lines=(list,), needs=(list,), people=(list,), items=(dict,))
-INSIDE = {"lines": dict, "needs": str, "people": str}                    # every other list holds whole numbers
+              lines=(list,), needs=(list,), people=(list,), places=(list,), items=(dict,))
+INSIDE = {"lines": dict, "needs": str, "people": str, "places": str}                    # every other list holds whole numbers
 
 
 def right(value, kind):
@@ -112,6 +112,10 @@ ROUTES = [
     ("POST", r"/runs/([\w-]+)/cancel", "volunteer", lambda me, b, r: only(store.release(r, me["user"], "CANCELLED", me["user"]), "status")),
     ("POST", r"/runs/([\w-]+)/deliver", "volunteer", lambda me, b, r: only(store.deliver(me["user"], r, b), "to_return")),
     ("POST", r"/runs/([\w-]+)/could-not", "volunteer", lambda me, b, r: only(store.could_not_deliver(me["user"], r, b.get("why")), "to_return")),
+    ("POST", r"/trips/plan", "volunteer", lambda me, b: store.preview_trip(b.get("hub_id"), b.get("places") or [], b.get("vehicle"))),
+    ("POST", r"/trips", "volunteer", lambda me, b: store.claim_trip(me["user"], me["name"], b.get("hub_id"), b.get("places"), b.get("vehicle"))),
+    ("POST", r"/trips/([\w-]+)/cancel", "volunteer", lambda me, b, t: store.cancel_trip(me["user"], t)),
+    ("POST", r"/trips/([\w-]+)/handover", "hub", lambda me, b, t: store.hand_over_trip(me["scope"], me["user"], t)),
     ("POST", r"/spots", "volunteer", lambda me, b: store.report_spot(me["user"], b)),
     ("POST", r"/beds/said-no", "volunteer", lambda me, b: people.said_no(me, b.get("shelter"), b.get("why"))),
     ("POST", r"/moves/([\w-]+)/turned-away", "volunteer", lambda me, b, m: people.turned_away(me, m)),

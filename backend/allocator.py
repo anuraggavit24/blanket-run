@@ -5,6 +5,7 @@ The share decides how much of a hub's stock each place gets. It never decides
 that a place gets nothing: everyone with a need is considered for a minimum.
 """
 import heapq
+import itertools
 import math
 
 ITEMS = {"blanket": "Blankets",
@@ -26,6 +27,8 @@ TEMPO = 300                  # most items in one hub-to-hub trip
 MIN_TRIP = 40                # not worth sending a tempo for fewer
 FINISH = 10                  # a place needing this little (one bike load) is finished in one trip
 FINISH_SHARE = 0.25          # but small places together never take more than this much of a hub
+MAX_STOPS = 5                # places in one trip. 5 stops are 120 possible orders, quick to try them all
+DETOUR_KM = 5                # a trip is not stretched by more than this for one more place
 KEEP_BACK = 0.1              # a hub never gives away its last 10%
 
 
@@ -146,6 +149,46 @@ def km(a, b):
     h = (math.sin((la2 - la1) / 2) ** 2
          + math.cos(la1) * math.cos(la2) * math.sin(math.radians(b["lng"] - a["lng"]) / 2) ** 2)
     return 12742 * math.asin(math.sqrt(h))
+
+
+def route(hub, stops):
+    """The shortest round trip from the hub through every stop, and its length in km.
+
+    This is the travelling salesman problem. With at most 5 stops there are 120 orders,
+    so every one is tried and the answer is exact. Straight lines, not roads.
+    """
+    stops = sorted(stops, key=lambda s: s["drop_id"])              # so equal routes always come out the same way
+    if not stops:
+        return [], 0.0
+    legs = {(a["drop_id"], b["drop_id"]): km(a, b) for a in stops for b in stops}
+    ends = {s["drop_id"]: km(hub, s) for s in stops}
+
+    def length(order):
+        ids = [s["drop_id"] for s in order]
+        return ends[ids[0]] + ends[ids[-1]] + sum(legs[pair] for pair in zip(ids, ids[1:]))
+    best = min(itertools.permutations(stops), key=length)
+    return list(best), length(best)
+
+
+def plan_trip(hub, offers, places, limit):
+    """Start with the most urgent small place, then keep adding the one that lengthens the trip least.
+
+    Only places this trip can finish. Stops at MAX_STOPS, when the vehicle is full, or when the next
+    place is more than DETOUR_KM out of the way.
+    """
+    left = sorted((o for o in offers if o["total"] == o["need"] <= limit), key=lambda o: (-o["urgency"], -o["need"], o["drop_id"]))
+    chosen, stops, length = [], [], 0.0
+    while left and len(chosen) < MAX_STOPS:
+        options = [(route(hub, stops + [places[o["drop_id"]]])[1] - length, n, o) for n, o in enumerate(left[:1] if not chosen else left)]
+        extra, _, o = min(options, key=lambda x: x[:2])
+        if chosen and extra > DETOUR_KM:
+            break
+        chosen.append(o)
+        stops.append(places[o["drop_id"]])
+        length += extra
+        limit -= o["total"]
+        left = [x for x in left if x is not o and x["total"] <= limit]
+    return chosen
 
 
 def suggest(hubs, drops, arriving=None):

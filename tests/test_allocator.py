@@ -79,3 +79,31 @@ def test_a_small_place_is_finished_in_one_trip_but_not_at_everyones_expense():
     many = [drop(f"S{i}", 10, adults=10) for i in range(9)]
     got = {o["drop_id"]: o["total"] for o in a.build_plan([hub(blankets=100)], many + [big])[0]}
     assert sum(got.values()) == 100 and got["B"] > 50
+
+
+def spot(i, lat, lng, need=5, urgency=1):
+    return dict(drop_id=i, lat=lat, lng=lng), dict(drop_id=i, total=need, need=need, urgency=urgency)
+
+
+def test_the_route_is_the_shortest_possible():
+    import itertools
+    rnd, base = random.Random(4), dict(lat=28.6, lng=77.2)
+    for _ in range(40):
+        stops = [dict(drop_id=str(i), lat=28.6 + rnd.uniform(-.05, .05), lng=77.2 + rnd.uniform(-.05, .05)) for i in range(rnd.randint(1, 5))]
+        order, length = a.route(base, stops)
+        walk = lambda o: sum(a.km(x, y) for x, y in zip([base, *o], [*o, base]))
+        assert abs(walk(order) - length) < 1e-9 and length <= min(map(walk, itertools.permutations(stops))) + 1e-9
+        assert length <= sum(2 * a.km(base, s) for s in stops) + 1e-9        # never longer than going one by one
+        assert a.route(base, stops[::-1])[0] == order
+    assert a.route(base, []) == ([], 0.0)
+
+
+def test_a_planned_trip_starts_urgent_stays_close_and_fits():
+    base = dict(lat=28.6, lng=77.2)
+    made = [spot("near", 28.61, 77.2), spot("urgent", 28.62, 77.2, urgency=3), spot("far", 28.9, 77.2), spot("big", 28.61, 77.21, need=39), spot("part", 28.61, 77.2)]
+    made[4][1]["total"] = 3                                          # cannot be finished, so not for a trip
+    places, offers = {p["drop_id"]: p for p, _ in made}, [o for _, o in made]
+    assert [o["drop_id"] for o in a.plan_trip(base, offers, places, 40)] == ["urgent", "near"]
+    many = [spot(str(i), 28.6 + i / 1000, 77.2) for i in range(9)]
+    places, offers = {p["drop_id"]: p for p, _ in many}, [o for _, o in many]
+    assert len(a.plan_trip(base, offers, places, 300)) == 5 and len(a.plan_trip(base, offers, places, 10)) == 2

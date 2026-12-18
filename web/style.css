@@ -129,6 +129,13 @@ td.n,th.n{text-align:right} details summary{cursor:pointer;font-weight:500;paddi
 .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:24px 36px;margin-top:18px}
 .bars li{display:grid;grid-template-columns:1fr auto;gap:2px 10px;padding:4px 0} .bars i{grid-column:1/-1;grid-row:2;height:10px;background:var(--ink);min-width:2px} .bars li:has(+li){border:0}
 
+.stops{list-style:none;padding:0;margin:0;display:grid} .stops.offer{padding:14px 16px;margin:14px 0}
+.stops li{display:grid;grid-template-columns:30px 1fr auto;gap:10px;align-items:start;padding:10px 0}
+.stops li::before{content:attr(data-n);background:var(--ink);color:#fff;border-radius:50%;width:28px;height:28px;display:grid;place-items:center;font:600 1.05rem/1 var(--head)}
+.stops li.on::before{background:var(--madder)} .stops li.done::before{background:var(--neem)}
+.route{display:block;width:100%;max-height:240px;margin:6px 0} .route path{fill:none;stroke:var(--ink);stroke-width:2;stroke-dasharray:6 5} .route circle{fill:var(--madder)} .route circle.done{fill:var(--neem)}
+.route text{fill:#fff;font:600 15px var(--head);text-anchor:middle} .route rect{fill:var(--turmeric);stroke:var(--ink);stroke-width:2}
+
 @media (max-width:1080px){.desk{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:700px){.maps{grid-template-columns:minmax(0,1fr)} .delhi .hub text{font-size:30px!important} .delhi .hub .pct{font-size:27px!important;transform:translateY(5px)}}
 @media (max-width:860px){

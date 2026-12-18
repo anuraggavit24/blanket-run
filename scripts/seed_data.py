@@ -17,7 +17,7 @@ from population import DAY, HOUR, People
 
 PEOPLE = int(os.environ.get("DEMO_PEOPLE", "45000"))     # adults with cards and their children, over the past year
 TONIGHT = 6700 / 45000                                   # the share of them in a shelter tonight
-FORMAT = 4                                               # raise this when rows change shape, so old demo data is replaced
+FORMAT = 5                                               # raise this when rows change shape, so old demo data is replaced
 BEDS, SHELTERS = 11000, 197
 #        id               name              lat      lng      how full  east of the Yamuna
 HUBS = [("narela", "Narela", 28.848, 77.100, .84, False), ("azadpur", "Azadpur", 28.715, 77.172, .17, False),
@@ -178,17 +178,22 @@ def rows(size=PEOPLE):
         cards, adults, ages = live(s, kind, status="out", ended=now - int(rnd.triangular(1.2, 355, 60) * DAY))
         count += len(adults) + len(ages)
 
+    spread = random.Random(9)
+
+    def around(n, hub):                                                # a little way off, on the hub's own side of the river
+        side = spread.uniform(.002, .02)
+        return round(hub["lat"] + spread.uniform(-.018, .018), 4), round(hub["lng"] + (side if HUBS[n][5] else -side), 4)
     for n, hub in enumerate(hubs):
         for k, kind in enumerate(HOMES[:2] if n % 3 else HOMES):
             many = rnd.randint(18, 60)
             people = {0: (many, 3, 0), 1: (0, 3, many), 2: (many, 2, 0)}[k]
-            add(f"{kind}, {hub['name']} {'ABC'[k]}", hub["name"], "home", hub["hub_id"], hub["lat"], hub["lng"], people,
+            add(f"{kind}, {hub['name']} {'ABC'[k]}", hub["name"], "home", hub["hub_id"], *around(n, hub), people,
                 round(sum(people) * rnd.uniform(.5, .9)), rnd.choice(("heated", "sound", "damaged")),
                 f"{kind} near {hub['name']} (invented address)", rnd.randint(1, 20))
         for k, spot in enumerate(("bus shelter", "closed shop fronts", "park wall")):      # small groups volunteers have reported
             many = rnd.randint(5, 10)
             kids = rnd.choice((0, 0, 1, 2))
-            add(f"Small group, {hub['name']} {k + 1}", hub["name"], "street", hub["hub_id"], hub["lat"], hub["lng"], (kids, many - kids - 1, 1), rnd.randint(0, 2),
+            add(f"Small group, {hub['name']} {k + 1}", hub["name"], "street", hub["hub_id"], *around(n, hub), (kids, many - kids - 1, 1), rnd.randint(0, 2),
                 rnd.choice(("roofed", "open")), f"By the {spot}, {hub['name']} (invented spot)", rnd.uniform(1, 9))
 
     for line in (Path(__file__).parent / "street_areas.txt").read_text().split("\n"):

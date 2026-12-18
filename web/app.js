@@ -138,6 +138,10 @@ async function post(path, body = {}) {
     throw e;
   }
 }
+async function planTrip(places) {
+  const { ui } = state, hub = ui.plan?.hub_id || (ui.zone === "all" ? null : ui.zone);
+  ui.plan = await post("/trips/plan", { hub_id: hub, vehicle: ui.vehicle, places });
+}
 const list = (v, prefix, count) => Array.from({ length: count }, (_, i) => v[prefix + i]);
 const ticked = (v, prefix) => Object.keys(v).filter(k => k.startsWith(prefix) && v[k]).map(k => k.slice(prefix.length));
 const said = (text, work) => async (v, f) => { await work(v, f); return text; };
@@ -179,6 +183,20 @@ const top = () => { draw(); window.scrollTo(0, 0); };
 const tap = (text, work) => b => act(b, async () => { await work(b); return text; });
 const CLICKS = {
   jump: b => { const el = $(b.dataset.to); if (el.tagName === "DETAILS") el.open = true; el.scrollIntoView({ block: "start" }); el.querySelector("input,select,button")?.focus({ preventScroll: true }); },
+  plan: b => act(b, () => planTrip([])),
+  "plan-less": b => act(b, () => planTrip(state.ui.plan.stops.map(s => s.drop_id).filter(i => i !== b.dataset.drop))),
+  "plan-off": () => { state.ui.plan = null; draw(); },
+  "plan-claim": b => act(b, async () => {
+    const p = state.ui.plan;
+    try {
+      const r = await post("/trips", { hub_id: p.hub_id, vehicle: p.vehicle, places: p.stops.map(s => s.drop_id) });
+      state.ui.plan = null; window.scrollTo(0, 0);
+      return r.gone ? `${n(r.stops, "stop")} held for you. Someone else took ${r.gone}.` : `${n(r.stops, "stop")} held for you`;
+    } catch (e) { if (e.status === 409) state.ui.plan = null; throw e; }        // a dropped connection keeps the plan, to send again
+  }),
+  "trip-cancel": tap("Trip cancelled", b => post(`/trips/${b.dataset.id}/cancel`)),
+  "trip-handover": tap("Handover confirmed", b => post(`/trips/${b.dataset.id}/handover`)),
+  stop: b => { state.ui.stop = b.dataset.run; draw(); $(".steps")?.scrollIntoView({ block: "center" }); },
   home: () => state.me ? signOut() : refresh(true),
   out: signOut,
   in: b => act(b, () => signIn(b.dataset.user)),
@@ -231,7 +249,14 @@ main.addEventListener("input", e => {
     const box = $(`[data-change="${change}"]`); box.focus(); box.setSelectionRange(box.value.length, box.value.length); return;
   }
   if (e.target.dataset.family && e.target.checked) main.querySelectorAll(`[data-family="${e.target.dataset.family}"]`).forEach(x => { x.checked = true; });
-  if (change) { state.ui[change] = e.target.value; e.target.blur(); draw(); return; }
+  if (change === "more") {
+    const add = e.target.value;
+    if (add) { e.target.blur(); act(null, () => planTrip([...state.ui.plan.stops.map(s => s.drop_id), add])); }
+    return;
+  }
+  if (change) {
+    state.ui.plan = null;                                         // another hub or vehicle means another trip
+    state.ui[change] = e.target.value; e.target.blur(); draw(); return; }
   const f = e.target.closest("form"); if (f) f.dataset.dirty = "1";
 });
 

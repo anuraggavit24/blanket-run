@@ -293,3 +293,106 @@ def test_giving_up_late_is_not_taken_off_twice(net, monkeypatch):
     monkeypatch.setattr(net, "now", lambda: real + 91 * 60)
     assert net.let_go_overdue() == 1
     net.could_not_deliver("asha", r["run_id"], "own_reason"); books_balance(net)
+
+
+# ---------- trips with several stops ----------
+
+def trip(net, who="asha", vehicle="car", places=None):
+    places = places or [s["drop_id"] for s in net.preview_trip(HUB, [], vehicle)["stops"]]
+    return net.claim_trip(who, who.title(), HUB, places, vehicle), places
+
+
+def stops_of(net, who):
+    return sorted((r for r in net.scan("RUNS") if r["kind"] == "run" and r["volunteer"] == who), key=lambda r: r["stop"])
+
+
+def test_a_whole_trip_from_claim_to_return(net):
+    import views
+    plan = net.preview_trip(HUB, [], "car")
+    assert 2 <= len(plan["stops"]) <= 5 and plan["km"] < plan["apart_km"]
+    got, _ = trip(net); books_balance(net)
+    runs = stops_of(net, "asha")
+    assert got["stops"] == len(runs) == len(plan["stops"]) and got["total"] <= 40
+    assert [r["drop_id"] for r in runs] == [s["drop_id"] for s in plan["stops"]] and len({r["trip_id"] for r in runs}) == 1
+    with pytest.raises(Problem):
+        claim(net, drop=street(net))                                     # one trip at a time
+    with pytest.raises(Problem):
+        net.hand_over_trip("narela", "x", runs[0]["trip_id"])
+    net.hand_over_trip(HUB, "hub", runs[0]["trip_id"]); books_balance(net)
+    for r in runs:
+        indoors = r["drop_type"] in ("shelter", "home")
+        if r is runs[-1]:
+            net.could_not_deliver("asha", r["run_id"], "closed")
+        else:
+            assert views.volunteer_view({"user": "asha"})["run"]["run_id"] == r["run_id"]      # the next stop comes up by itself
+            net.deliver("asha", r["run_id"], dict(given=full(r), lost=same(r), children=1, adults=9, seniors=1, covered=0, condition="sound" if indoors else "open"))
+        books_balance(net)
+    last = views.volunteer_view({"user": "asha"})
+    assert last["run"]["run_id"] == runs[-1]["run_id"] and last["run"]["to_return"] == runs[-1]["total"]
+    net.take_return(HUB, "hub", runs[-1]["run_id"], full(runs[-1]), same(runs[-1])); books_balance(net)
+    assert views.volunteer_view({"user": "asha"})["run"] is None
+    claim(net, drop=street(net))
+
+
+def test_two_trips_never_share_a_stop(net, monkeypatch):
+    """Both volunteers plan the same trip. Ravi's claim lands while Asha's is being written."""
+    _places = [s["drop_id"] for s in net.preview_trip(HUB, [], "car")["stops"]]
+    real, raced = net.db().transact_write_items, []
+
+    def slow(**kw):
+        if not raced:
+            raced.append(1)
+            trip(net, "ravi", places=_places[:2])
+        return real(**kw)
+    monkeypatch.setattr(net.db(), "transact_write_items", slow)
+    got, _ = trip(net, places=_places)
+    assert got["gone"] >= 2 and got["stops"] >= 1
+    a, b = ({r["drop_id"] for r in stops_of(net, who)} for who in ("asha", "ravi"))
+    assert not a & b and b == set(_places[:2]); books_balance(net)
+
+
+def test_every_stop_taken_is_refused_and_bad_trips_too(net):
+    places = [s["drop_id"] for s in net.preview_trip(HUB, [], "car")["stops"]]
+    trip(net, "ravi", places=places)
+    for bad in (places, [], places[:1] * 2, [str(i) for i in range(6)], [SHELTER]):
+        with pytest.raises(Problem):
+            net.claim_trip("asha", "Asha", HUB, bad, "car")
+    with pytest.raises(Problem):
+        net.claim_trip("asha", "Asha", "narela", places, "car")
+    books_balance(net)
+
+
+def test_cancel_a_trip_or_drop_one_stop(net):
+    stock = net.get("HUBS", HUB)["stock"]
+    trip(net)
+    runs = stops_of(net, "asha")
+    net.release(runs[0]["run_id"], "asha", "CANCELLED", "asha"); books_balance(net)
+    with pytest.raises(Problem):
+        net.cancel_trip("ravi", runs[0]["trip_id"])
+    assert net.cancel_trip("asha", runs[0]["trip_id"])["stops"] == len(runs) - 1; books_balance(net)
+    assert net.get("HUBS", HUB)["stock"] == stock
+    claim(net)
+
+
+def test_a_trip_left_waiting_expires_and_a_short_bag_is_handed_over_alone(net, monkeypatch):
+    trip(net)
+    runs = stops_of(net, "asha")
+    runs.sort(key=lambda r: -r["total"])
+    net.handover(HUB, "hub", runs[0]["run_id"], [x["qty"] - (i == 0) for i, x in enumerate(runs[0]["lines"])]); books_balance(net)
+    real = net.now()
+    monkeypatch.setattr(net, "now", lambda: real + 21 * 60)
+    with pytest.raises(Problem):
+        net.hand_over_trip(HUB, "hub", runs[0]["trip_id"])
+    assert net.expire_old_claims() == len(runs) - 1; books_balance(net)
+    assert net.get("RUNS", "ACTIVE#asha")["open"] == [runs[0]["run_id"]]
+
+
+def test_more_stops_get_more_time(net, monkeypatch):
+    trip(net)
+    runs = stops_of(net, "asha")
+    net.hand_over_trip(HUB, "hub", runs[0]["trip_id"])
+    allowed, real = 90 + 30 * (len(runs) - 1), net.now()
+    monkeypatch.setattr(net, "now", lambda: real + (allowed - 1) * 60)
+    assert net.let_go_overdue() == 0
+    monkeypatch.setattr(net, "now", lambda: real + (allowed + 1) * 60)
+    assert net.let_go_overdue() == len(runs); books_balance(net)
