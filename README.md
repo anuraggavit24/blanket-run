@@ -6,28 +6,192 @@ Blanket Run sends blankets and warm clothes to the people in Delhi who need them
 
 Built for Winter Hacks (WeMakeDevs x AWS Builder Center).
 
-**What is real in the demo:** 194 street areas and their head counts, from the Housing and Land Rights Network's Winter Plan (October 2024), and night shelter positions on the map. **Everything else is made up by a program:** shelters, homes, people, stock, needs and conditions. Hub positions are our own proposal.
+**Watch the demo (2 min 40 s): https://youtu.be/qw0eQPQcELk**
 
-### The 45,000 made-up people
+| | |
+|---|---|
+| ![Map of the 12 hubs and how full each is](docs/map.png) | **12 hubs, 197 shelters, 194 street areas.** The admin sees which hub has what, and what to move where |
 
-No one in the demo is real. Names are drawn at random. `scripts/population.py` sets the crowd to match what is known about Delhi:
+| Plan a trip | Hub packs a bag for each stop | On the road | No signal |
+|---|---|---|---|
+| ![Trip plan](docs/plan.png) | ![Hub counter](docs/hub.png) | ![Delivery](docs/deliver.png) | ![Saved on the phone](docs/offline.png) |
 
-| | In the demo | What it is matched to |
+## Contents
+
+[The problem](#the-problem) | [Features](#features) | [How it was worked out](#how-it-was-worked-out) | [Architecture](#architecture) | [AWS services](#aws-services-and-why) | [Data](#data-model) | [What makes it work](#what-makes-it-work) | [Privacy](#who-can-see-what) | [Run it](#run-it-on-your-computer-no-aws-needed) | [Deploy it](#put-it-on-aws) | [Tests](#tests) | [Before real use](#before-real-use)
+
+## The problem
+
+In winter, blankets go where it is easy to drop them, not where they are needed.
+
+- Two groups visit the same spot while another gets nobody.
+- Stock sits in one place while another runs out.
+- A shelter turns people away while another has free beds, and neither knows.
+- When someone who always comes stops coming, nobody is told.
+
+Blanket Run is for the people who do this work: **volunteers, hub staff, shelters, safety staff, donors** and an **admin**. Each has their own page.
+
+## Features
+
+| Area | What it does |
+|---|---|
+| Sharing out | Splits each hub's stock by need, age and how bad conditions are |
+| Claims | A volunteer claims, the hub counts out, the delivery is recorded, leftovers come back |
+| Trips | Up to 5 small places in one trip, in the shortest order |
+| No signal | Deliveries are saved on the phone and sent later, counted once |
+| Beds | Finds free beds that suit the person and holds them while the shelter answers |
+| Person cards | Needs, never illnesses. Only if the person agrees |
+| Safety checks | Open by themselves when someone does not arrive, or a regular stops coming |
+| Donations | Anyone can book a pickup without an account |
+| End of winter | Shelters give back what nobody needs. It is washed and kept |
+| Forecast | Which hub is likely to run out in the next 3 nights |
+| Hindi | Every shelter page and error message |
+
+## How it was worked out
+
+One question, again and again: what are we missing?
+
+1. **It began as a plan for Pune,** then moved to Delhi, where the need is larger and a street survey exists.
+2. **Blankets alone were not enough.** Children and adults need clothes that fit, so stock is kept by size.
+3. **Some people need a bed, not a blanket.** So shelters and volunteers can find a free one.
+4. **Some people disappear.** So a missed arrival, or a regular who stops coming, opens a safety check.
+5. **A list of vulnerable people is dangerous.** So volunteers never browse personal details, and women-only shelters and children's homes stay unnamed until pickup.
+6. **Checking stock first is not enough.** Two people can check at the same moment. So stock, place and run change together in one transaction, or not at all.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph People
+    V[Volunteer]
+    H[Hub]
+    S[Shelter]
+    F[Safety person]
+    A[Admin]
+    D[Donor]
+  end
+  subgraph AWS
+    W[Amplify Hosting<br/>website]
+    G[API Gateway<br/>HTTP API]
+    C[Cognito<br/>accounts and roles]
+    L[Lambda<br/>API, Python 3.13]
+    T[Lambda<br/>timer jobs]
+    E[EventBridge Scheduler<br/>every minute]
+    DB[(DynamoDB<br/>12 tables)]
+    N[SNS<br/>messages and alerts]
+    R[Amazon Location Service<br/>road distances]
+    M[CloudWatch<br/>logs and alarms]
+  end
+  V & H & S & F & A & D --> W
+  W --> G
+  C -. signs tokens .-> G
+  G --> L
+  L --> DB
+  L --> R
+  L --> N
+  E --> T
+  T --> DB
+  T --> N
+  L --> M
+  T --> M
+  M --> N
+```
+
+Everything except the website is in one file, `template.yaml`. `deploy.sh` sets it all up and uploads the site.
+
+### One claim, step by step
+
+```mermaid
+sequenceDiagram
+  participant P as Volunteer's phone
+  participant G as API Gateway
+  participant L as Lambda
+  participant D as DynamoDB
+  participant H as Hub
+  P->>G: Claim this place, with a key of its own
+  G->>G: Check the sign-in token
+  G->>L: Pass it on
+  L->>D: Read this hub and its places
+  L->>L: Work out the fair share again
+  L->>D: One transaction: stock, place, run, ledger, key
+  alt Nothing changed in between
+    D-->>L: Saved
+    L-->>P: Held for 20 minutes
+    L-->>H: A volunteer is coming
+  else Someone was faster
+    D-->>L: Refused, nothing saved
+    L->>D: Read again and retry
+    L-->>P: If it is gone, offer the next place
+  end
+```
+
+### The life of a run
+
+```mermaid
+stateDiagram-v2
+  [*] --> CLAIMED: volunteer claims
+  CLAIMED --> EXPIRED: not collected in 20 minutes
+  CLAIMED --> CANCELLED: volunteer cancels
+  CLAIMED --> PICKED_UP: hub counts it out
+  PICKED_UP --> DELIVERED: recorded, count or leftovers to come
+  PICKED_UP --> CLOSED: recorded, nothing more to do
+  DELIVERED --> CLOSED: shelter confirms, hub counts leftovers in
+  CLOSED --> [*]
+```
+
+### When someone does not arrive
+
+```mermaid
+flowchart LR
+  A[Shelter asks for a bed] --> B{Other shelter<br/>says yes?}
+  B -- no --> A
+  B -- yes --> C[Person travels]
+  C --> D{Arrived?}
+  D -- yes --> E[Checked in]
+  D -- no --> F[Safety check opens]
+  F --> G[Volunteer visits the hub<br/>and shows ID]
+  G --> H[Reports back]
+  H --> I[Safety person closes it]
+```
+
+## AWS services, and why
+
+| Service | Used for | Why |
 |---|---|---|
-| **Tonight** | | |
-| In shelters | 6,733 people in 197 shelters | 6,700 in the [shelter board's report](https://www.delhishelterboard.in/occupancy-report/) for 16 December 2026 |
-| Kinds of shelter | 17 for women, 19 for families, most of the rest for men | [Delhi government, winter 2025-26](https://www.tribuneindia.com/news/delhi/govt-sets-up-250-winter-shelters-for-homeless) |
-| Children, among people with cards | 8% | Follows from the kinds of shelter |
-| Men, among adults with cards | 90% | Follows from the kinds of shelter |
-| **The past year** (everyone with a card, 45,000 people) | | |
-| Children | 20% | 20.2% of homeless people, [IHRN survey, 2010](http://www.ihrn.org.in/files/editor/Delhi%20Homeless%20Shelter%20Plan_A%20Survey%20of%20the%20Homeless%20in%20Delhi.pdf) |
-| Men, among adults | 82% | About 80% male, same survey |
-| Aged 19 to 36, among adults | 54% | More than half, [IGSSS study quoted by Mander and Jacob, 2010](https://hlrn.org.in/documents/Homeless_Deaths_Streets.pdf) |
-| Family size | 4.7 people, 54% children | 5.4 people, 48% children, [48 families in one Delhi shelter, 2018](https://www.researchgate.net/publication/324844507_Sociodemographic_and_Economic_Characteristics_of_a_Homeless_Community_in_Delhi_India) |
+| **Lambda** | One function for the API, one for timed jobs | Blankets go out in short bursts. No server sits idle |
+| **API Gateway** (HTTP API) | Routes, speed limit, checking tokens | Bad requests stop before any code runs |
+| **DynamoDB** | All data | Transactions with conditions stop double claims |
+| **Cognito** | Accounts and roles | Passwords are never stored by this project |
+| **EventBridge Scheduler** | A job every minute | Frees old claims and notices missed arrivals without anyone watching |
+| **SNS** | Messages and alerts | One topic, with a filter so each person gets only their own |
+| **Amazon Location Service** | Road distances for trips | Looked up once, then kept. Straight lines if it does not answer |
+| **CloudWatch** | Logs and three alarms | Says so if the timer fails or stops, or the API keeps failing |
+| **Amplify Hosting** | The website | HTTPS without setting up a server |
+| **IAM** | Separate permissions for each function | The app cannot delete a ledger line |
+| **Systems Manager** Parameter Store | The demo accounts' password | Kept out of the code |
 
-Tonight has fewer women and children than the year because most shelter beds in Delhi are for men only. About 1 person in 8 in a shelter has no card, so the admin page shows 5,980 people with cards tonight, not 6,733.
+**AWS open source and free tools:** AWS SAM, Boto3, cfn-lint, and DynamoDB Local for the race test.
 
-**Our own guesses:** 45,000 people passing through in a year, how long they stay, how often they move, and how many need medicine or a doctor.
+**The rest of the stack:** Python 3.13, plain JavaScript with no framework and no build step, a service worker for offline use, pytest, moto, GitHub Actions, Docker.
+
+## Data model
+
+| Table | Holds |
+|---|---|
+| Hubs | Stock ready, stock in washing, position |
+| Drops | Every shelter, home and street area: people, needs, what is on the way. Index by hub |
+| Private | Exact addresses, kept apart from everything else |
+| Runs | Claims, trips, hub-to-hub moves, and each volunteer's lock |
+| Ledger | One line for every item in or out. Only added to |
+| People | Person cards. Index by shelter. Delete themselves a year after the last visit |
+| Moves | Requests for beds and who is travelling |
+| Checks | Safety checks |
+| Access | Who opened which card, and when |
+| Pickups | Donations and things given back |
+| Done | Requests already handled, so a repeat is not counted twice. Kept a week |
+| Meta | Summaries, forecast history, saved road distances |
+
+Each row that can be changed by two people has a version number. A write names the version it read. If the row has moved on, DynamoDB refuses the whole transaction.
 
 ## What makes it work
 
@@ -61,15 +225,7 @@ Tonight has fewer women and children than the year because most shelter beds in 
 
 A card says what someone needs, never an illness. A name is optional and Aadhaar is never asked for. Cards delete themselves a year after the last visit.
 
-## How it fits together
-
-    Browser -> Amplify Hosting (website)
-            -> API Gateway -> checks the Cognito sign-in -> Lambda (Python) -> DynamoDB
-    EventBridge Scheduler -> a second Lambda, every minute -> frees claims and beds, notices missed arrivals,
-                             reopens stuck checks -> SNS emails the safety person (no personal details)
-    Amazon Location Service -> road distances for trips (at most 100 lookups a day)
-    SNS topic with a filter for each person -> email or SMS to the one who needs to act
-    CloudWatch alarms -> email if the timer fails or stops, or the API keeps failing
+## What is in each file
 
 | Folder | What is in it |
 |---|---|
@@ -86,6 +242,45 @@ A card says what someone needs, never an illness. A name is optional and Aadhaar
 | `template.yaml` | Every AWS resource except the website |
 | `scripts/` | Made-up people and places, demo accounts, website upload |
 | `tests/` | `python -m pytest`. GitHub runs them on every push, with the race test also against Amazon's DynamoDB Local |
+
+## Tests
+
+    python -m pytest
+
+105 tests. The ones that matter most:
+
+- **20 people tap the same place at once,** with real threads. One gets it.
+- **Random nights** of claims, losses, cancellations and returns. Every item must still be accounted for.
+- **The same request sent 10 times at once** counts once.
+- **Every role against every route.** Nobody reaches a page that is not theirs.
+- **Private places** stay unnamed until pickup.
+
+`.github/workflows/checks.yml` runs them on every push, and repeats the race test against DynamoDB Local. To race the app once it is on AWS: `python3 scripts/race.py`.
+
+## The demo data
+
+**What is real in the demo:** 194 street areas and their head counts, from the Housing and Land Rights Network's Winter Plan (October 2024), and night shelter positions on the map. **Everything else is made up by a program:** shelters, homes, people, stock, needs and conditions. Hub positions are our own proposal.
+
+### The 45,000 made-up people
+
+No one in the demo is real. Names are drawn at random. `scripts/population.py` sets the crowd to match what is known about Delhi:
+
+| | In the demo | What it is matched to |
+|---|---|---|
+| **Tonight** | | |
+| In shelters | 6,733 people in 197 shelters | 6,700 in the [shelter board's report](https://www.delhishelterboard.in/occupancy-report/) for 16 December 2026 |
+| Kinds of shelter | 17 for women, 19 for families, most of the rest for men | [Delhi government, winter 2025-26](https://www.tribuneindia.com/news/delhi/govt-sets-up-250-winter-shelters-for-homeless) |
+| Children, among people with cards | 8% | Follows from the kinds of shelter |
+| Men, among adults with cards | 90% | Follows from the kinds of shelter |
+| **The past year** (everyone with a card, 45,000 people) | | |
+| Children | 20% | 20.2% of homeless people, [IHRN survey, 2010](http://www.ihrn.org.in/files/editor/Delhi%20Homeless%20Shelter%20Plan_A%20Survey%20of%20the%20Homeless%20in%20Delhi.pdf) |
+| Men, among adults | 82% | About 80% male, same survey |
+| Aged 19 to 36, among adults | 54% | More than half, [IGSSS study quoted by Mander and Jacob, 2010](https://hlrn.org.in/documents/Homeless_Deaths_Streets.pdf) |
+| Family size | 4.7 people, 54% children | 5.4 people, 48% children, [48 families in one Delhi shelter, 2018](https://www.researchgate.net/publication/324844507_Sociodemographic_and_Economic_Characteristics_of_a_Homeless_Community_in_Delhi_India) |
+
+Tonight has fewer women and children than the year because most shelter beds in Delhi are for men only. About 1 person in 8 in a shelter has no card, so the admin page shows 5,980 people with cards tonight, not 6,733.
+
+**Our own guesses:** 45,000 people passing through in a year, how long they stay, how often they move, and how many need medicine or a doctor.
 
 ## Run it on your computer (no AWS needed)
 
