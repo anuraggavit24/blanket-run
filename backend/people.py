@@ -12,6 +12,7 @@ import secrets
 import uuid
 
 import allocator
+import notify
 import store
 from allocator import people_in
 from store import Problem, atomic, create, get, must, now, save, scan, text, whole
@@ -179,10 +180,11 @@ def answer_move(me, move_id, yes):
             raise Problem("That request is for a different shelter.", 403)
         if m["status"] != "REQUESTED":
             raise Problem("This request is no longer waiting.", 409)
+        told = {"ok": True, "to": f"user:{m['by']}" if m["by_role"] == "volunteer" else f"shelter:{m['from_id']}"}
         if yes:
             m.update(status="ACCEPTED", arrive_by=now() + ARRIVE_MINUTES * 60)
-            return [save("MOVES", m)], {"ok": True}
-        return _undo(m, "DECLINED"), {"ok": True}
+            return [save("MOVES", m)], told
+        return _undo(m, "DECLINED"), told
     return atomic(build)
 
 
@@ -681,6 +683,9 @@ def tell_safety(send):
         c = get("CHECKS", row["check_id"])
         step = "has opened. Please look at it now." if c["status"] == "OPEN" else "needs a volunteer. Nobody has it yet."
         send(f"Blanket Run: safety check at {hubs[c['hub_id']]} hub", f"A safety check at {hubs[c['hub_id']]} hub {step}\n\nSign in to see it. No details are sent by email.")
+        notify.tell(f"safety:{c['hub_id']}", f"Blanket Run: a safety check at {hubs[c['hub_id']]} hub {step}", "Blanket Run: safety check")
+        if c["status"] == "ASKED":
+            notify.tell("volunteers", f"Blanket Run: a safety check needs a volunteer. If you can help, accept it in the app and visit {hubs[c['hub_id']]} hub with your ID.", "Blanket Run: can you help?")
         c["told"] = True
         store.db().transact_write_items(TransactItems=[save("CHECKS", c)])
         return True

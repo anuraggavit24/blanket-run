@@ -7,9 +7,13 @@ import re
 
 import boto3
 
+import accounts
+import notify
 import people
+import pickups
 import store
 import views
+from accounts import ROLES
 from store import Problem
 
 _demo_password = None
@@ -21,7 +25,7 @@ def who(event):
     if not claims:
         raise Problem("Please sign in.", 401)
     groups = re.findall(r"[a-z]+", str(claims.get("cognito:groups", "")))
-    role = next((r for r in ("admin", "volunteer", "hub", "safety", "shelter") if r in groups), None)
+    role = next((r for r in ROLES if r in groups), None)
     if not role:
         raise Problem("This account has no role yet. Ask an admin.", 403)
     return {"user": claims["cognito:username"], "role": role,
@@ -48,26 +52,28 @@ def demo_login(body):
 
 # What each field must look like. Checked once here, so nothing further in meets a surprise.
 SHAPES = {str: """id run_id drop_id hub_id item vehicle near type place condition shelter why outcome reason card to name stays size looks usual_spot
-                  contact_name contact_phone family_with user key""",
-          int: "change children adults seniors covered men women free_beds years leave_by clean worn c02 c37 c813 as am al",
+                  contact_name contact_phone family_with user key password hub hub_id slot how phone where""",
+          int: "day change children adults seniors covered men women free_beds years leave_by clean worn c02 c37 c813 as am al",
           bool: """agreed in_danger id_seen police_told yes same near_hospital new_tonight contact_safe dont_look
-                   toilet female_guard lockers parking womens_room"""}
+                   on toilet female_guard lockers parking womens_room"""}
 SHAPES = {field: (kind,) for kind, fields in SHAPES.items() for field in fields.split()}
 SHAPES.update(qty=(int, list), used=(bool, list), given=(list,), lost=(list,), unused=(list,), received=(list,), child_ages=(list,),
               lines=(list,), needs=(list,), people=(list,), places=(list,), items=(dict,))
+LONG = {"session": 4000}                                                                # everything else is at most 300 letters
+SHAPES["session"] = (str,)
 INSIDE = {"lines": dict, "needs": str, "people": str, "places": str}                    # every other list holds whole numbers
 
 
-def right(value, kind):
+def right(value, kind, longest=300):
     if kind is int:
         return isinstance(value, int) and not isinstance(value, bool) and abs(value) < 10 ** 11
-    return isinstance(value, kind) and (kind is not str or len(value) <= 300)
+    return isinstance(value, kind) and (kind is not str or len(value) <= longest)
 
 
 def read(event):
     """The request as a tidy dict: known fields only, each the right kind, or a clear message."""
     try:
-        raw = event.get("body") or "{}"
+        raw = event.get("body") or json.dumps(event.get("queryStringParameters") or {})
         body = json.loads(base64.b64decode(raw) if event.get("isBase64Encoded") else raw)
     except (ValueError, RecursionError):
         body = None
@@ -77,7 +83,7 @@ def read(event):
     for field, value in body.items():
         if field not in SHAPES or value is None:
             continue
-        good = any(right(value, kind) for kind in SHAPES[field])
+        good = any(right(value, kind, LONG.get(field, 300)) for kind in SHAPES[field])
         if good and isinstance(value, list):
             good = len(value) <= 100 and all(right(x, INSIDE.get(field, int)) for x in value)
         if good and field == "lines":
@@ -93,27 +99,57 @@ def only(row, *keys):
     return {k: row[k] for k in (*keys, "repeated") if k in row}
 
 
+def then(result, tell, *keys):
+    """Let someone know, but only the first time. A repeated tap sends no second message."""
+    if not result.get("repeated"):
+        tell(result)
+    return only(result, *keys)
+
+
+def coming(me, hub_id, result):
+    """Tell the hub to start packing."""
+    notify.tell(f"hub:{hub_id}", f"Blanket Run: {me['name']} is coming for {result['total']} items within {store.CLAIM_MINUTES} minutes.")
+
+
+def alerts(me, b):
+    if os.environ.get("DEMO_MODE", "on") == "on":              # anyone can open a demo account, so it could be used to pester strangers
+        raise Problem("Messages are off in the demo, because anyone can open these accounts.", 403)
+    return notify.subscribe(me["role"], me["user"], me["scope"], b.get("where")) if b.get("where") else notify.stop(me["user"])
+
+
 # (method, path pattern, role or roles, action). Role None means no sign-in needed.
 ROUTES = [
     ("GET", r"/stats", None, lambda me, b: views.public_view()),
     ("POST", r"/demo-login", None, lambda me, b: demo_login(b)),
+    ("POST", r"/login", None, lambda me, b: accounts.sign_in(b)),
+    ("POST", r"/new-password", None, lambda me, b: accounts.new_password(b)),
+    ("POST", r"/donate", None, lambda me, b: pickups.donate(b)),
+    ("GET", r"/alerts", ROLES, lambda me, b: notify.current(me["user"])),
+    ("POST", r"/alerts", ROLES, alerts),
 
     ("GET", r"/admin", "admin", lambda me, b: views.admin_view()),
     ("GET", r"/admin/hub/([\w-]+)", "admin", lambda me, b, h: views.admin_places(h)),
     ("POST", r"/admin/approve", "admin", lambda me, b: store.approve(me["user"], b.get("id"))),
     ("POST", r"/admin/adjust", "admin", lambda me, b: store.adjust(
         me["user"], b.get("hub_id"), b.get("item"), b.get("change"), b.get("why"))),
+    ("POST", r"/admin/season", "admin", lambda me, b: pickups.season(b.get("on"))),
 
     ("POST", r"/runs/([\w-]+)/write-off", "admin", lambda me, b, r: only(store.write_off(me["user"], r), "missing")),
 
-    ("GET", r"/volunteer", "volunteer", lambda me, b: views.volunteer_view(me)),
-    ("POST", r"/runs", "volunteer", lambda me, b: only(store.claim(
-        me["user"], me["name"], b.get("run_id"), b.get("drop_id"), b.get("hub_id"), b.get("lines"), b.get("vehicle")), "total", "asked")),
+    ("GET", r"/volunteer", "volunteer", lambda me, b: views.volunteer_view(me, b.get("hub"))),
+    ("GET", r"/areas", "volunteer", lambda me, b: views.areas()),
+    ("POST", r"/runs", "volunteer", lambda me, b: then(store.claim(
+        me["user"], me["name"], b.get("run_id"), b.get("drop_id"), b.get("hub_id"), b.get("lines"), b.get("vehicle")),
+        lambda r: coming(me, b["hub_id"], r), "total", "asked")),
     ("POST", r"/runs/([\w-]+)/cancel", "volunteer", lambda me, b, r: only(store.release(r, me["user"], "CANCELLED", me["user"]), "status")),
     ("POST", r"/runs/([\w-]+)/deliver", "volunteer", lambda me, b, r: only(store.deliver(me["user"], r, b), "to_return")),
     ("POST", r"/runs/([\w-]+)/could-not", "volunteer", lambda me, b, r: only(store.could_not_deliver(me["user"], r, b.get("why")), "to_return")),
     ("POST", r"/trips/plan", "volunteer", lambda me, b: store.preview_trip(b.get("hub_id"), b.get("places") or [], b.get("vehicle"))),
-    ("POST", r"/trips", "volunteer", lambda me, b: store.claim_trip(me["user"], me["name"], b.get("hub_id"), b.get("places"), b.get("vehicle"))),
+    ("POST", r"/trips", "volunteer", lambda me, b: then(store.claim_trip(
+        me["user"], me["name"], b.get("hub_id"), b.get("places"), b.get("vehicle")), lambda r: coming(me, b["hub_id"], r), "stops", "gone", "total")),
+    ("POST", r"/pickups/([\w-]+)/take", "volunteer", lambda me, b, p: then(pickups.take(me, p), lambda r: notify.tell(
+        f"hub:{r['hub_id']}", f"Blanket Run: {me['name']} will collect {r['total']} donated items and bring them to you."), "total")),
+    ("POST", r"/pickups/([\w-]+)/put-back", "volunteer", lambda me, b, p: pickups.put_back(me, p)),
     ("POST", r"/trips/([\w-]+)/cancel", "volunteer", lambda me, b, t: store.cancel_trip(me["user"], t)),
     ("POST", r"/trips/([\w-]+)/handover", "hub", lambda me, b, t: store.hand_over_trip(me["scope"], me["user"], t)),
     ("POST", r"/spots", "volunteer", lambda me, b: store.report_spot(me["user"], b)),
@@ -127,6 +163,9 @@ ROUTES = [
     ("POST", r"/hub/take-in", "hub", lambda me, b: store.take_in(me["scope"], me["user"], b.get("item"), b.get("qty"), b.get("used"))),
     ("POST", r"/hub/washed", "hub", lambda me, b: store.washed(me["scope"], me["user"], b.get("item"), b.get("clean"), b.get("worn"))),
     ("POST", r"/hub/received/([\w-]+)", "hub", lambda me, b, r: store.receive_transfer(me["scope"], me["user"], r, b.get("items"))),
+    ("POST", r"/pickups/([\w-]+)/count-in", "hub", lambda me, b, p: pickups.count_in(me, p, b.get("items"))),
+    ("POST", r"/pickups/([\w-]+)/cancel", "hub", lambda me, b, p: pickups.cancel(me, p)),
+    ("POST", r"/pickups/([\w-]+)/again", "hub", lambda me, b, p: pickups.again(me, p)),
     ("POST", r"/runs/([\w-]+)/handover", "hub", lambda me, b, r: store.handover(me["scope"], me["user"], r, b.get("qty"))),
     ("POST", r"/runs/([\w-]+)/return", "hub", lambda me, b, r: store.take_return(
         me["scope"], me["user"], r, b.get("unused"), b.get("used"))),
@@ -140,6 +179,7 @@ ROUTES = [
 
     ("GET", r"/shelter", "shelter", lambda me, b: views.shelter_view(me)),
     ("POST", r"/shelter/tonight", "shelter", lambda me, b: people.tonight(me["scope"], b)),
+    ("POST", r"/shelter/give-back", "shelter", lambda me, b: pickups.give_back(me, b)),
     ("POST", r"/runs/([\w-]+)/received", "shelter", lambda me, b, r: store.confirm_receipt(me["scope"], me["user"], r, b.get("received"))),
     ("POST", r"/people", "shelter", lambda me, b: people.add_card(me, b)),
     ("POST", r"/people/check-in", "shelter", lambda me, b: people.check_in(me, b.get("card"))),
@@ -150,9 +190,11 @@ ROUTES = [
     ("POST", r"/people/(\w+)/check", "shelter", lambda me, b, p: people.start_check(me, p, b.get("reason"))),
 
     ("POST", r"/beds", ("shelter", "volunteer"), lambda me, b: people.find_beds(me, b)),
-    ("POST", r"/moves", ("shelter", "volunteer"), lambda me, b: people.request_move(me, b)),
+    ("POST", r"/moves", ("shelter", "volunteer"), lambda me, b: then(people.request_move(me, b), lambda r: notify.tell(
+        f"shelter:{b['to']}", f"Blanket Run: someone needs a bed tonight. Please answer in the app within {people.HOLD_MINUTES} minutes."), "move_id")),
     ("POST", r"/moves/([\w-]+)/cancel", ("shelter", "volunteer"), lambda me, b, m: people.cancel_move(me, m)),
-    ("POST", r"/moves/([\w-]+)/answer", "shelter", lambda me, b, m: people.answer_move(me, m, b.get("yes") is True)),
+    ("POST", r"/moves/([\w-]+)/answer", "shelter", lambda me, b, m: then(people.answer_move(me, m, b.get("yes") is True), lambda r: notify.tell(
+        r["to"], "Blanket Run: the shelter said yes. Open the app to see where to go." if b.get("yes") is True else "Blanket Run: the shelter said no. Open the app to find another bed."), "ok")),
     ("POST", r"/moves/([\w-]+)/arrived", "shelter", lambda me, b, m: people.arrived(me, m, b)),
 ]
 

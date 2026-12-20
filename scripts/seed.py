@@ -36,7 +36,7 @@ client("lambda").update_function_configuration(FunctionName=fn, Description=f"Bl
 print("Demo accounts ready.")
 
 db = boto3.resource("dynamodb", region_name=REGION)
-tables = {t: db.Table(out[f"{t.capitalize()}Table"]) for t in ("HUBS", "DROPS", "PRIVATE", "RUNS", "LEDGER", "PEOPLE", "MOVES", "CHECKS", "ACCESS", "META", "DONE")}
+tables = {t: db.Table(out[f"{t.capitalize()}Table"]) for t in ("HUBS", "DROPS", "PRIVATE", "RUNS", "LEDGER", "PEOPLE", "MOVES", "CHECKS", "ACCESS", "META", "DONE", "PICKUPS")}
 
 
 def wipe():

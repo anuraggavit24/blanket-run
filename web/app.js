@@ -1,7 +1,10 @@
 import { $, h, n, sum, api, state, newId, ITEMS } from "./core.js";
 import { admin, hub, safety } from "./staff.js";
 import { volunteer, load } from "./field.js";
-import { shelter } from "./shelter.js";
+import { shelter, t } from "./shelter.js";
+import { signInPage, donatePage, alertsForm } from "./public.js";
+import { inHindi } from "./hindi.js";
+import * as offline from "./offline.js";
 
 const main = $("#main");
 const fresh = () => ({ zone: "all", vehicle: "bike", runId: newId(), hindi: state.ui.hindi });
@@ -13,7 +16,7 @@ state.ui = fresh();
 
 function toast(text, bad) {
   const t = $("#toast");
-  t.textContent = text; t.className = bad ? "on bad" : "on";
+  t.textContent = state.ui.hindi && state.me?.role === "shelter" ? inHindi(text) : text; t.className = bad ? "on bad" : "on";
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.className = "", 5000);
 }
 
@@ -29,21 +32,39 @@ const PEOPLE = {
 };
 async function signIn(user) {
   const { token } = await api("POST", "/demo-login", { user });
-  remember({ user, token, role: PEOPLE[user].role, name: PEOPLE[user].name, as: PEOPLE[user].as });
-  state.ui = fresh(); state.data = null; draw(); window.scrollTo(0, 0); main.focus({ preventScroll: true });
-}                                                               // act() loads the page next
-function signOut() { remember(null); state.ui = fresh(); state.data = null; refresh(); }
+  remember({ user, token, demo: true, role: PEOPLE[user].role, name: PEOPLE[user].name, as: PEOPLE[user].as });
+  enter();
+}
+async function signedIn(r) {                                     // from the real sign-in page
+  if (r.new_password) { state.ui.fresh = { user: state.ui.trying, session: r.session }; draw(); return; }
+  remember({ user: r.user, token: r.token, role: r.role, name: r.name, as: r.role === "safety" ? "safety person" : r.role }); enter();
+  state.alerts = await api("GET", "/alerts").catch(() => null);
+}
+function enter() { state.ui = fresh(); state.data = null; state.areas = null; draw(); window.scrollTo(0, 0); main.focus({ preventScroll: true }); }
+function signOut() { offline.wipe(); remember(null); state.alerts = null; state.offline = 0; state.ui = fresh(); state.data = null; refresh(); }
 
 // ---------- loading and drawing ----------
 async function refresh(force) {
   const asked = state.me;
   try {
-    const d = await api("GET", asked ? `/${asked.role}` : "/stats");
+    const { zone } = state.ui, d = await api("GET", asked ? `/${asked.role}${asked.role === "volunteer" && zone !== "all" ? `?hub=${zone}` : ""}` : "/stats");
     if (asked !== state.me) return;
-    state.data = d;
+    if (asked?.role === "volunteer" && zone !== state.ui.zone) return refresh(force);       // they chose another hub meanwhile
+    const back = state.offline; state.data = d; state.offline = 0; state.at = Date.now();
+    if (offline.waiting().length) {                              // there is signal again
+      const sent = await offline.flush(api);
+      if (sent) { toast(sent === 1 ? "Signal is back. What you recorded has been sent." : `Signal is back. ${sent} things you recorded have been sent.`); return refresh(true); }
+    }
+    offline.remember();
+    if (back) force = true;
     if (asked?.role === "admin") await loadPlaces();
   } catch (e) {
     if (e.status === 401 && state.me) { toast("You were signed out. Choose a role to continue.", true); return signOut(); }
+    if (!e.status && asked?.role === "volunteer") {               // no signal: carry on with the last good copy
+      const kept = !state.data && offline.recall(asked.user);
+      if (kept) { state.data = kept.data; state.at = kept.at; }
+      if (state.data) { const first = !state.offline; state.offline = 1; if (first || force) draw(); return; }
+    }
     if (!state.data) { main.innerHTML = h`<p class="wait err">${e.message}</p>`.s; lastText = ""; }
     return;
   }
@@ -58,17 +79,20 @@ async function loadPlaces() {
   if (ui.hub === hub && state.data === data) ui.places = { hub, list: places };
 }
 function draw() {
-  const { me, data } = state;
+  const { me, data, ui } = state;
   $("#top").innerHTML = h`<div class="bar"><a class="brand" href="#" data-do="home">Blanket Run</a>${me
-    ? h`<span>${me.name}, ${me.as}</span><button data-do="out">Switch role</button>` : ""}</div><div class="weave"></div>
-    <div class="note">Demo. Street counts are from a 2024 survey. Every shelter, person and stock number is made up by a program. Never enter a real person.</div>`.s;
+    ? h`<span>${me.name}, ${me.as}</span><button data-do="out">${me.demo ? "Switch role" : "Sign out"}</button>` : state.ui.page === "login" ? "" : h`<button data-do="page" data-page="login">Sign in</button>`}</div><div class="weave"></div>
+    ${(me ? me.demo : data?.demo) ? h`<div class="note">Demo. Street counts are from a 2024 survey. Every shelter, person and stock number is made up by a program. Never enter a real person.</div>` : ""}
+    ${state.offline ? h`<div class="note lost" role="status">No signal. Showing your run as it was at ${new Date(state.at).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })}. What you record is kept on this phone and sent later.</div>` : ""}`.s;
   if (!data) return;
-  const text = ({ admin, volunteer, hub, shelter, safety }[me?.role] || landing)().s;
+  const text = ({ admin, volunteer, hub, shelter, safety }[me?.role] || (ui.page === "login" ? signInPage : ui.page === "donate" ? donatePage : landing))().s
+    + (me && !me.demo && me.role !== "admin" ? h`<div class="phone after">${alertsForm(t)}</div>`.s : "");
   if (text === lastText) return;
   const open = [...main.querySelectorAll("details")].map(d => d.open), keep = document.activeElement?.closest?.("[data-hub]")?.dataset.hub;
   lastText = text; main.innerHTML = text;
   main.querySelectorAll("details").forEach((d, i) => { if (open[i]) d.open = true; });
   if (keep) $(`svg [data-hub="${keep}"]`)?.focus({ preventScroll: true });
+  if (!state.areas && $("[data-areas]", main)) api("GET", "/areas").then(r => { state.areas = r.areas; draw(); }).catch(() => {});
 }
 
 // ---------- landing ----------
@@ -78,15 +102,16 @@ function landing() {
       <h1>A clean blanket, a safe bed, and someone who notices if you don't come back</h1>
       <p>Blanket Run sends blankets and warm clothes to the people in Delhi who need them most tonight, finds free beds that suit them, and checks on anyone who goes missing in between.</p>
       <p><b class="num">${left.toLocaleString("en-IN")}</b> people still need a blanket. <b class="num">${data.delivered}</b> items delivered so far.</p>
+      <p><button class="main" data-do="page" data-page="donate">Give blankets or warm clothes</button></p>
     </div>
     <div class="blanket" role="img" aria-label="${data.zones.map(z => `${z.name}: ${z.covered} of ${z.people} people have a blanket`).join(". ")}">
       ${data.zones.map(z => { const full = z.people ? Math.floor(20 * z.covered / z.people) : 20;
         return h`<div class="stripe"><b>${z.name}</b><div class="threads">${Array.from({ length: 20 }, (_, i) => h`<i class="${i < full ? "" : "gap"}"></i>`)}</div><span class="num">${z.people - z.covered} without</span></div>`; })}
       <p class="key">Woven means covered. Each thread is 5% of the people around that hub.</p>
     </div></section>
-  <section class="enter"><h2>Try it as</h2><ul class="roles">
+  ${data.demo ? h`<section class="enter"><h2>Try it as</h2><ul class="roles">
     ${Object.entries(PEOPLE).map(([u, p]) => h`<li><h3>${p.title}</h3><p>${p.text}</p><button data-do="in" data-user="${u}">Open as ${p.name}</button></li>`)}
-  </ul></section>
+  </ul></section>` : ""}
   <section class="how">
     <div><h3>Who goes first</h3><p>People without a blanket, weighted for children, seniors, and how cold the place is. It decides the share, never who gets nothing.</p></div>
     <div><h3>Nothing used goes out unwashed</h3><p>Anything that comes back used waits in washing. The app will not offer it again until the hub says it is clean.</p></div>
@@ -125,7 +150,7 @@ async function claim(offer) {
 }
 // Each thing sent gets a key. If the reply is lost, sending it again uses the same key, so it is never counted twice.
 const sending = {};
-async function post(path, body = {}) {
+async function post(path, body = {}, later) {
   const old = sending[path], mine = sending[path] = old && Date.now() - old.at < 600000 ? old : { key: newId(), at: Date.now() };
   try {
     const r = await api("POST", path, { ...body, key: mine.key });
@@ -133,6 +158,10 @@ async function post(path, body = {}) {
     if (r.repeated) setTimeout(() => toast("This had already been saved, so it was not counted twice."), 50);
     return r;
   } catch (e) {
+    if (!e.status && later && offline.keep(path, body, mine.key, later.run, later.what)) {           // no signal: keep it, send it later
+      delete sending[path]; state.offline = 1;
+      return { later: true };
+    }
     if (e.status && e.status < 500) delete sending[path];         // a clear no. Otherwise it may have gone through
     else if (!e.status) e.message = "The connection dropped. Press the same button again. It will not be counted twice.";
     throw e;
@@ -141,14 +170,23 @@ async function post(path, body = {}) {
 async function planTrip(places) {
   const { ui } = state, hub = ui.plan?.hub_id || (ui.zone === "all" ? null : ui.zone);
   ui.plan = await post("/trips/plan", { hub_id: hub, vehicle: ui.vehicle, places });
+  if (ui.plan.stops.length) ui.zone = ui.plan.hub_id;             // so its other places can be added
 }
 const list = (v, prefix, count) => Array.from({ length: count }, (_, i) => v[prefix + i]);
 const ticked = (v, prefix) => Object.keys(v).filter(k => k.startsWith(prefix) && v[k]).map(k => k.slice(prefix.length));
 const said = (text, work) => async (v, f) => { await work(v, f); return text; };
+const KEPT = "Saved on this phone. It will send itself when you have signal.";
+const gifts = v => Object.fromEntries(Object.entries(v).filter(([k, q]) => k.startsWith("i:") && q).map(([k, q]) => [k.slice(2), q]));
 const FORMS = {
-  deliver: async (v, f) => { const c = +f.dataset.lines, r = await post(`/runs/${f.dataset.run}/deliver`, { ...v, given: list(v, "g", c), lost: list(v, "l", c) }); return r.to_return ? `Recorded. Bring ${r.to_return} back.` : "Delivery recorded. Thank you."; },
+  login: async v => { state.ui.trying = v.user; await signedIn(await api("POST", "/login", v)); },
+  "new-password": async v => signedIn(await api("POST", "/new-password", { ...v, ...state.ui.fresh })),
+  donate: async v => { state.ui.booked = { how: v.how, ...await post("/donate", { ...v, day: +v.day, used: v.used === "yes", items: gifts(v) }) }; window.scrollTo(0, 0); },
+  "give-back": async v => { const r = await post("/shelter/give-back", { ...v, day: +v.day, items: gifts(v) }); return `Pickup booked. Reference ${r.ref}`; },
+  "count-in": async (v, f) => { const r = await post(`/pickups/${f.dataset.id}/count-in`, { items: gifts(v) }); return `${n(r.total, "item")} counted in`; },
+  alerts: async v => { await post("/alerts", v); state.alerts = await api("GET", "/alerts"); return state.alerts.kind === "email" ? "Press Confirm in the email we just sent you" : "Messages are on"; },
+  deliver: async (v, f) => { const c = +f.dataset.lines, r = await post(`/runs/${f.dataset.run}/deliver`, { ...v, given: list(v, "g", c), lost: list(v, "l", c) }, { run: f.dataset.run, what: "Delivery" }); return r.later ? KEPT : r.to_return ? `Recorded. Bring ${r.to_return} back.` : "Delivery recorded. Thank you."; },
   spot: async v => { const d = await post("/spots", v); state.ui.spot = false; state.ui.zone = d.hub_id; return `${d.shown} added`; },
-  "could-not": async (v, f) => { const r = await post(`/runs/${f.dataset.run}/could-not`, v); return `Thank you for telling us. Bring ${n(r.to_return, "item")} back.`; },
+  "could-not": async (v, f) => { const r = await post(`/runs/${f.dataset.run}/could-not`, v, { run: f.dataset.run, what: "Could not deliver" }); return r.later ? KEPT : `Thank you for telling us. Bring ${n(r.to_return, "item")} back.`; },
   handover: said("Handover confirmed", (v, f) => post(`/runs/${f.dataset.run}/handover`, { qty: list(v, "q", Object.keys(v).length) })),
   return: said("Return confirmed", (v, f) => post(`/runs/${f.dataset.run}/return`, { unused: list(v, "c", +f.dataset.lines), used: list(v, "w", +f.dataset.lines) })),
   transfer: said("Count confirmed", (v, f) => post(`/hub/received/${f.dataset.run}`, { items: v })),
@@ -197,7 +235,20 @@ const CLICKS = {
   "trip-cancel": tap("Trip cancelled", b => post(`/trips/${b.dataset.id}/cancel`)),
   "trip-handover": tap("Handover confirmed", b => post(`/trips/${b.dataset.id}/handover`)),
   stop: b => { state.ui.stop = b.dataset.run; draw(); $(".steps")?.scrollIntoView({ block: "center" }); },
-  home: () => state.me ? signOut() : refresh(true),
+  home: () => { state.ui.page = ""; state.me?.demo ? signOut() : refresh(true); },
+  page: b => { Object.assign(state.ui, { page: b.dataset.page, booked: null, fresh: null }); top(); },
+  "alerts-off": b => act(b, async () => { await post("/alerts"); state.alerts = null; return "Messages are off"; }),
+  nearest: b => { b.disabled = true; navigator.geolocation.getCurrentPosition(at => {
+      const far = x => Math.hypot(x.lat - at.coords.latitude, (x.lng - at.coords.longitude) * .88), best = [...state.data.hubs].sort((a, c) => far(a) - far(c))[0];
+      if (far(best) > .5) { b.disabled = false; return toast("You seem to be outside Delhi. Choose a hub from the list.", true); }
+      state.ui.zone = best.hub_id; state.ui.plan = null; toast(`${best.name} is your nearest hub`); refresh(true);
+    }, () => { b.disabled = false; toast("Your phone did not share its location. Choose a hub from the list.", true); }, { timeout: 10000, maximumAge: 300000 }); },
+  "pickup-take": tap("It is yours. The address is below.", b => post(`/pickups/${b.dataset.id}/take`)),
+  "pickup-back": tap("No problem. Someone else can take it.", b => post(`/pickups/${b.dataset.id}/put-back`)),
+  "pickup-cancel": b => { if (b.dataset.sure) return act(b, async () => { await post(`/pickups/${b.dataset.id}/cancel`); return "Booking cancelled"; }); b.dataset.sure = 1; b.textContent = "Sure? Press again"; },
+  "pickup-again": tap("Planned again, same time", b => post(`/pickups/${b.dataset.id}/again`)),
+  season: b => act(b, async () => { const on = !state.data.season; await post("/admin/season", { on }); return on ? "Shelters are now asked what they can give back" : "Shelters are no longer asked"; }),
+  unsent: b => { offline.forget(b.dataset.id); draw(); },
   out: signOut,
   in: b => act(b, () => signIn(b.dataset.user)),
   tab: b => { Object.assign(state.ui, { tab: b.dataset.tab, card: null, beds: null, party: null, spot: false }); top(); },
@@ -256,9 +307,16 @@ main.addEventListener("input", e => {
   }
   if (change) {
     state.ui.plan = null;                                         // another hub or vehicle means another trip
-    state.ui[change] = e.target.value; e.target.blur(); draw(); return; }
+    state.ui[change] = e.target.value; e.target.blur(); draw(); if (change === "zone") refresh(true); return; }
   const f = e.target.closest("form"); if (f) f.dataset.dirty = "1";
 });
 
+if (!state.me) {                                                 // opened again from the home screen with no signal, in the middle of a run
+  const kept = offline.recall();
+  if (kept && (!navigator.onLine || matchMedia("(display-mode:standalone)").matches)) remember(kept.me);
+}
 draw(); refresh();
-setInterval(() => { if (!document.hidden && !busy && !state.ui.card) refresh(); }, 6000);
+if (state.me && !state.me.demo) api("GET", "/alerts").then(r => { state.alerts = r; }).catch(() => {});
+addEventListener("online", () => refresh(true));
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => { /* the site works without it */ });
+setInterval(() => { if (!document.hidden && !busy && !state.ui.card && !state.ui.page) refresh(); }, 6000);

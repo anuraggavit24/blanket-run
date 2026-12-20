@@ -45,7 +45,7 @@ def books_balance(net):
             held = h["stock"].get(i, 0) + h["wash"].get(i, 0)
             assert h["stock"].get(i, 0) >= 0 and h["wash"].get(i, 0) >= 0
             assert held == sum(e["change"] * e["items"].get(i, 0) for e in led if e["hub_id"] == h["hub_id"]), (h["name"], i)
-    came_in = sum(sum(e["items"].values()) * e["change"] for e in led if e["kind"] in ("DONATED", "ADJUSTED", "WORN_OUT"))
+    came_in = sum(sum(e["items"].values()) * e["change"] for e in led if e["kind"] in ("DONATED", "GIVEN_BACK", "ADJUSTED", "WORN_OUT"))
     held = sum(sum(h["stock"].values()) + sum(h["wash"].values()) for h in hubs)
     out = 0
     for r in rows:

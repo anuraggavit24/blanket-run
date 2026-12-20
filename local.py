@@ -7,6 +7,7 @@ DynamoDB is replaced by an in-memory copy, so every restart begins fresh.
 Signing in is simplified here. On AWS, Cognito issues the tokens and API Gateway checks them.
 """
 import json, os, sys, threading
+from urllib.parse import parse_qsl
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -22,6 +23,11 @@ USERS = {u: {"cognito:username": u, "name": n, "cognito:groups": f"[{r}]", "cust
 lock = threading.Lock()                                                          # the in-memory copy is not thread-safe
 
 
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128                                                     # the default of 5 drops a burst of requests
+    daemon_threads = True
+
+
 class Web(SimpleHTTPRequestHandler):
     def __init__(self, *a):
         super().__init__(*a, directory=str(ROOT / "web"))
@@ -31,18 +37,23 @@ class Web(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def api(self):
-        path = self.path.split("?")[0]
+        path, _, query = self.path.partition("?")
         body = self.rfile.read(int(self.headers.get("content-length") or 0)).decode()
         if path == "/demo-login":
             user = json.loads(body or "{}").get("user")
             r = app.reply(200, {"token": user}) if user in USERS else app.reply(400, {"error": "Choose one of the demo accounts."})
+        elif path == "/login":                                                   # on AWS, Cognito checks the password
+            body_ = json.loads(body or "{}")
+            user = USERS.get(body_.get("user"))
+            r = app.reply(200, {"token": body_["user"], "user": body_["user"], "role": user["cognito:groups"][1:-1], "name": user["name"]}) \
+                if user and body_.get("password") == "blanket" else app.reply(401, {"error": "Wrong username or password. After several wrong tries, wait a few minutes."})
         else:
             claims = USERS.get((self.headers.get("authorization") or "").removeprefix("Bearer "))
             ctx = {"http": {"method": self.command}}
             if claims:
                 ctx["authorizer"] = {"jwt": {"claims": claims}}
             with lock:
-                r = app.handler({"rawPath": path, "requestContext": ctx, "body": body})
+                r = app.handler({"rawPath": path, "requestContext": ctx, "body": body, "queryStringParameters": dict(parse_qsl(query))})
         out = r["body"].encode()
         self.send_response(r["statusCode"])
         self.send_header("content-type", "application/json")
@@ -80,4 +91,4 @@ if __name__ == "__main__":
     local_db.fast_reads()
     threading.Thread(target=timer, daemon=True).start()
     print("Blanket Run is at http://localhost:8000  (Ctrl+C to stop)")
-    ThreadingHTTPServer(("127.0.0.1", 8000), Web).serve_forever()
+    Server((os.environ.get("HOST", "127.0.0.1"), 8000), Web).serve_forever()

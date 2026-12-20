@@ -1,8 +1,9 @@
 // The shelter's pages, in English or Hindi.
 import { h, ago as agoEn, minsLeft, state, tick, on, options, Raw } from "./core.js";
 import { HI } from "./hindi.js";
+import { SLOTS, days, when } from "./public.js";
 
-const t = s => state.ui.hindi && state.me?.role === "shelter" ? HI[s] || s : s;
+export const t = s => state.ui.hindi && state.me?.role === "shelter" ? HI[s] || s : s;
 const ago = secs => !state.ui.hindi || state.me?.role !== "shelter" ? agoEn(secs) : secs < 90 ? "अभी" : secs < 5400 ? `${Math.round(secs / 60)} मिनट पहले`
   : secs < 172800 ? `${Math.round(secs / 3600)} घंटे पहले` : `${Math.round(secs / 86400)} दिन पहले`;
 const ITEM = { blanket: "Blankets", c02: "Age 0 to 2", c37: "Age 3 to 7", c813: "Age 8 to 13", as: "Adult small", am: "Adult medium", al: "Adult large" };
@@ -36,6 +37,15 @@ export function shelter() {
     <div class="phone" ${new Raw(ui.hindi ? 'lang="hi"' : "")}><h1>${data.shelter.name}</h1>${tab === "people" ? (ui.card ? cardForm(ui.card) : folk()) : tab === "bed" ? moving() : tonight()}</div>`;
 }
 
+function givingBack() {                                        // asked for at the end of winter, possible at any time
+  const { season, giving, now } = state.data, p = giving[0];
+  if (p && p.status !== "MISSED") return h`<section class="offer"><h2>${t("Give back what nobody needs")}</h2><p><b>${when(p)}</b>. ${p.ref}</p><p>${p.volunteer_name ? `${p.volunteer_name} ${t("is coming to collect")}` : t("Waiting for a volunteer")}</p></section>`;
+  const form = h`${p ? h`<p class="err">${t("Nobody came. The hub will call you.")}</p>` : ""}<p class="small">${t("Never take a blanket someone is still using.")}</p><form data-form="give-back"><div class="row">${Object.entries(ITEM).map(([i, s]) => num(`i:${i}`, s, 0, 'max="500"'))}</div>
+    <div class="row"><label>${t("Day")}<select name="day">${options(days(now, t, state.ui.hindi ? "hi-IN" : "en-IN"), "1")}</select></label><label>${t("Time")}<select name="slot">${options(SLOTS.map(([k, s]) => [k, t(s)]))}</select></label></div><button>${t("Book a pickup")}</button></form>`;
+  return season ? h`<section class="offer first"><h2>${t("Anything you can give back?")}</h2><p>${t("Winter is ending. What nobody needs any more can be washed and kept for next year.")}</p>${form}</section>`
+    : h`<details class="offer"><summary>${t("Give back what nobody needs")}</summary>${form}</details>`;
+}
+
 function tonight() {
   const { shelter: d, coming, to_confirm, moves_in, alerts, checks, now } = state.data, here = d.children + d.adults + d.seniors;
   return h`${alerts.length ? h`<section class="offer first"><h2>${t("Please look")}</h2><ul class="stack">${alerts.map(a => h`<li><b>${a.name || t("No name given")}</b><p>${t(WHY[a.why])}. ${t("Last seen")} ${ago(now - a.last_seen)}.</p>
@@ -51,6 +61,7 @@ function tonight() {
       <details><summary>${t("The numbers have changed")}</summary><form data-form="tonight"><div class="row">${num("children", "Under 18", d.children)}${num("adults", "18 to 59", d.adults)}${num("seniors", "60 and over", d.seniors)}</div>
         <div class="row">${num("women", "Women, of all these adults", d.women)}${num("covered", "Have a blanket", d.covered)}${num("free_beds", "Free beds", d.free_beds, `max="${d.beds_total}"`)}</div>
         <h3>${t("Clothes needed")}</h3><div class="row">${["c02", "c37", "c813", "as", "am", "al"].map(k => num(k, ITEM[k], d.need[k] || 0))}</div>${FACTS.map(([k, s]) => tick(k, t(s), d[k]))}<button>${t("Save new numbers")}</button></form></details></section>
+    ${givingBack()}
     <section><h2>${t("Deliveries")}</h2>${coming.length ? h`<ul>${coming.map(r => h`<li>${r.volunteer_name}: ${r.total} ${t("items")}, ${t(r.status === "CLAIMED" ? "not collected yet" : "on the way")}</li>`)}</ul>` : h`<p>${t("Nothing on the way yet.")}</p>`}</section>
     ${checks.length ? h`<section><h2>${t("Being checked on")}</h2><ul>${checks.map(c => h`<li><b>${c.name || t("No name given")}</b>. ${t(WHY[c.reason])}, ${ago(now - c.opened_at)}. <button class="link" data-do="person" data-what="seen" data-id="${c.person_id}">${t("Seen, they are fine")}</button></li>`)}</ul><p class="small soft">${t("Call the other shelter first. If that does not help, the hub's safety person asks a volunteer.")}</p></section>` : ""}`;
 }

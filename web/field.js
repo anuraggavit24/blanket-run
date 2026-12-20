@@ -2,6 +2,8 @@
 import { h, n, ago, sum, minsLeft, state, ITEMS, CONDITIONS, items, lineText, options, num, tick } from "./core.js";
 import { tabs, OUTCOME, SAID_NO } from "./staff.js";
 import { bedList, partyFields } from "./shelter.js";
+import { when, giftLine } from "./public.js";
+import { mine, waiting, forget } from "./offline.js";
 
 const VEHICLE = { bike: "Bike or scooter, up to 10", car: "Car, up to 40", tempo: "Tempo, up to 300" };
 export function load(lines, limit) {                        // blankets first, then clothes, until the vehicle is full
@@ -23,8 +25,11 @@ function offerCard(o, first) {
 
 export function volunteer() {
   const { data, ui } = state, tab = ui.tab || "runs", busy = data.checks.filter(c => c.status !== "ASKED").length;
-  const top = tabs([["runs", "Runs"], ["bed", "Find a bed"], ["checks", `Safety checks${data.checks.length ? ` (${data.checks.length})` : ""}`]], tab);
-  return h`${top}<div class="phone">${tab === "bed" ? bed() : tab === "checks" ? checks() : data.trip?.length ? trip() : data.run ? currentRun(data.run, data.now) : ui.spot ? newSpot() : runs()}${danger}</div>`;
+  const top = tabs([["runs", "Runs"], ["bed", "Find a bed"], ["pickups", `Pickups${data.pickups.open.length + data.pickups.mine.length ? ` (${data.pickups.open.length + data.pickups.mine.length})` : ""}`], ["checks", `Safety checks${data.checks.length ? ` (${data.checks.length})` : ""}`]], tab);
+  const stuck = mine().filter(x => x.error), sent = new Set(waiting().map(x => x.run));
+  const run = data.run && sent.has(data.run.run_id) && !data.trip?.length ? { ...data.run, status: "SENDING" } : data.run;
+  return h`${top}<div class="phone">${stuck.map(x => h`<div class="next"><h3>This could not be saved: ${x.what}</h3><p>${x.error}</p><p class="soft">Tell the hub what you gave out, so their count is right.</p><button class="quiet" data-do="unsent" data-id="${x.id}">I have told them</button></div>`)}
+    ${tab === "bed" ? bed() : tab === "checks" ? checks() : tab === "pickups" ? pickups() : data.trip?.length ? trip(sent) : run ? currentRun(run, data.now) : ui.spot ? newSpot() : runs()}${danger}</div>`;
 }
 
 // A sketch of the route: the hub as a square, stops as numbers. Not a road map.
@@ -55,24 +60,24 @@ function planner() {
     ${sketch(p.hub_at, p.stops)}
     <ol class="stops">${p.stops.map((s, i) => h`<li data-n="${i + 1}"><div><b>${s.name}</b><p class="small">${s.total} items. ${s.reason}</p></div>${p.stops.length > 1 ? h`<button class="link" data-do="plan-less" data-drop="${s.drop_id}" aria-label="Remove ${s.name}">Remove</button>` : ""}</li>`)}</ol>
     ${more.length ? h`<label>Add another place<select data-change="more"><option value="">Choose</option>${options(more.map(o => [o.drop_id, `${o.name}, ${o.total} items`]))}</select></label>` : ""}
-    <button class="main" data-do="plan-claim">Claim all ${n(p.stops.length, "stop")}</button><button class="quiet" data-do="plan-off">Not now</button><p class="small soft">Distances are straight lines. Roads are longer.</p></section>`;
+    <button class="main" data-do="plan-claim">Claim all ${n(p.stops.length, "stop")}</button><button class="quiet" data-do="plan-off">Not now</button><p class="small soft">${p.by_road ? "Distances are by road." : "Distances are straight lines. Roads are longer."}</p></section>`;
 }
 
-const STOP = { CLAIMED: "To collect", PICKED_UP: "To deliver", DELIVERED: "Delivered", CLOSED: "Done", CANCELLED: "Dropped", EXPIRED: "Ran out of time" };
+const STOP = { CLAIMED: "To collect", PICKED_UP: "To deliver", DELIVERED: "Delivered", CLOSED: "Done", CANCELLED: "Dropped", SENDING: "Saved on this phone, not sent yet", EXPIRED: "Ran out of time" };
 function stopText(r) {
   return r.written_off ? "Written off" : r.status === "DELIVERED" && r.open ? `${r.to_return} to take back` : r.undelivered ? "Not delivered, taken back" : STOP[r.status];
 }
-function trip() {
-  const { data, ui } = state, all = data.trip, waiting = all.filter(r => r.status === "CLAIMED"), live = all.filter(r => !["CANCELLED", "EXPIRED"].includes(r.status));
+function trip(sent) {
+  const { data, ui } = state, all = data.trip.map(r => sent.has(r.run_id) ? { ...r, status: "SENDING", open: false } : r), waiting = all.filter(r => r.status === "CLAIMED"), live = all.filter(r => !["CANCELLED", "EXPIRED"].includes(r.status));
   if (waiting.length) return h`<h1>Your trip: ${n(live.length, "stop")}, ${sum(live, r => r.total)} items</h1>
     <div class="offer first"><h3>Go to ${waiting[0].hub_name} hub</h3><p>Collect one bag for each stop. The hub counts them out and confirms on their screen.</p><p><b>${n(minsLeft(waiting[0].expires_at, data.now), "minute")} left.</b> After that someone else can claim them.</p></div>
     ${sketch(data.hub_at, live)}
     <ol class="stops offer">${live.map(r => h`<li data-n="${r.stop}"><div><b>${r.drop_name}</b><p class="small">${items(box(r.lines))}</p></div>${r.status === "CLAIMED" && waiting.length > 1 ? h`<button class="link" data-do="cancel" data-run="${r.run_id}" aria-label="Drop ${r.drop_name}">Drop</button>` : h`<span class="small">${r.status === "CLAIMED" ? "" : stopText(r)}</span>`}</li>`)}</ol>
     <button class="quiet wide" data-do="trip-cancel" data-id="${waiting[0].trip_id}">Cancel the whole trip</button>`;
-  const now = all.find(r => r.run_id === ui.stop && r.open) || data.run, left = live.filter(r => r.status === "PICKED_UP").length;
-  return h`<section class="offer"><h2>${left ? `${n(left, "stop")} to go` : "Last thing: back to the hub"}</h2>${sketch(data.hub_at, live)}
-    <ol class="stops">${live.map(r => h`<li data-n="${r.stop}" class="${r.run_id === now.run_id ? "on" : r.open ? "" : "done"}"><div><b>${r.drop_name}</b><p class="small">${stopText(r)}</p></div>${r.open && r.run_id !== now.run_id ? h`<button class="link" data-do="stop" data-run="${r.run_id}" aria-label="Go to ${r.drop_name}">Open</button>` : ""}</li>`)}</ol></section>
-    ${currentRun(now, data.now)}`;
+  const now = all.find(r => r.run_id === ui.stop && r.open) || all.filter(r => r.open).sort((a, b) => (a.status === "DELIVERED") - (b.status === "DELIVERED") || a.stop - b.stop)[0], left = live.filter(r => r.status === "PICKED_UP").length;
+  return h`<section class="offer"><h2>${left ? `${n(left, "stop")} to go` : now ? "Last thing: back to the hub" : "All stops recorded"}</h2>${sketch(data.hub_at, live)}
+    <ol class="stops">${live.map(r => h`<li data-n="${r.stop}" class="${r.run_id === now?.run_id ? "on" : r.open ? "" : "done"}"><div><b>${r.drop_name}</b><p class="small">${stopText(r)}</p></div>${r.open && r.run_id !== now?.run_id ? h`<button class="link" data-do="stop" data-run="${r.run_id}" aria-label="Go to ${r.drop_name}">Open</button>` : ""}</li>`)}</ol></section>
+    ${now ? currentRun(now, data.now) : h`<p>Your last deliveries are saved on this phone. Keep this page open, or open it again when you have signal, and they will be sent.</p>`}`;
 }
 const box = lines => lines.reduce((b, x) => ({ ...b, [x.item]: (b[x.item] || 0) + x.qty }), {});
 
@@ -85,6 +90,7 @@ function runs() {
       <button data-do="claim-next">Claim ${sum(load(ui.next.offer.lines, data.vehicles[ui.vehicle]), x => x.qty)} items for ${ui.next.offer.name}</button>` : ""}<button class="quiet" data-do="next-off">See all runs</button></div>`}
     <div class="row wide"><label>Collect from<select data-change="zone"><option value="all">Any hub</option>${options(data.hubs.map(x => [x.hub_id, x.name]), ui.zone)}</select></label>
       <label>Travelling by<select data-change="vehicle">${options(Object.entries(VEHICLE), ui.vehicle)}</select></label></div>
+    <button class="link" data-do="nearest">Use the hub nearest to me</button>
     ${planner()}
     ${small.length ? h`<section><h2>Small places</h2><p class="small">One trip brings everything these places need, so the first to claim gets it.</p><ul class="stack">${small.map((o, i) => offerCard(o, i === 0))}</ul></section>` : ""}
     ${big.length ? h`<section><h2>Biggest need</h2><p class="small">Several volunteers can help here.</p><ul class="stack">${big.map((o, i) => offerCard(o, !small.length && i === 0))}</ul></section>` : ""}
@@ -92,15 +98,18 @@ function runs() {
     <button class="quiet wide" data-do="spot-on">Add a place you found</button>`;
 }
 
+const loading = h`<p data-areas>Loading</p>`;
 function newSpot() {
+  if (!state.areas) return loading;
   return h`<h1>Add a place you found</h1><p>Count people without waking or photographing anyone. Do not write names.</p>
-    <form data-form="spot"><label>Nearest area<select name="near">${options(state.data.areas.map(a => [a.drop_id, a.name]))}</select></label>
+    <form data-form="spot"><label>Nearest area<select name="near">${options(state.areas.map(a => [a.drop_id, a.name]))}</select></label>
       <label>Kind of place<select name="type"><option value="street">People sleep here most nights</option><option value="transit">Station or bus stand, people move on</option></select></label>
       <label>Where exactly<input name="place" minlength="5" maxlength="200" placeholder="Under the flyover, east side" required></label>${people()}${num("covered", "Already have a blanket", 0)}
       <label>Cover<select name="condition">${cover(["roofed", "open"])}</select></label><button class="main">Add this place</button><button type="button" class="quiet" data-do="spot-off">Go back</button></form>`;
 }
 
 function currentRun(r, now) {
+  if (r.status === "SENDING") return h`<h1>${n(r.total, "item")} for ${r.drop_name}</h1><div class="offer first"><h3>Saved on this phone</h3><p>It will be sent by itself when you have signal. You do not need to do it again.</p><p>If you have anything left over, bring it back to ${r.hub_name} hub.</p></div>`;
   const at = { CLAIMED: 0, PICKED_UP: 1, DELIVERED: 2 }[r.status], indoors = ["shelter", "home"].includes(r.drop_type), left = minsLeft(r.expires_at, now);
   return h`<h1>${n(r.total, "item")} for ${r.drop_name}</h1>
     <ol class="steps">${["Collect", "Deliver", "Return spares"].map((t, i) => h`<li class="${i < at ? "done" : i === at ? "on" : ""}">${t}</li>`)}</ol>
@@ -121,12 +130,21 @@ function currentRun(r, now) {
 const MOVE = { REQUESTED: "Waiting for the shelter to answer", ACCEPTED: "Yes, they are expected", DECLINED: "The shelter said no. Look for another.", EXPIRED: "No answer, so the beds were released", ARRIVED: "Arrived", NO_SHOW: "Did not arrive", CANCELLED: "Cancelled" };
 function bed() {
   const { data, ui } = state;
+  if (!state.areas) return loading;
   return h`<h1>Find a bed for someone</h1>${data.moves.length ? h`<ul class="stack">${data.moves.map(m => h`<li class="offer"><h3>${n(m.size, "person", "people")} to ${m.to_name}</h3><p>${MOVE[m.status]}</p>${m.place && h`<p class="place">${m.place}</p>`}
       ${["REQUESTED", "ACCEPTED"].includes(m.status) ? h`<button class="quiet" data-do="move-cancel" data-id="${m.move_id}">Cancel</button>` : ""}
       ${["ACCEPTED", "NO_SHOW"].includes(m.status) && !m.turned_away ? h`<button class="quiet" data-do="turned-away" data-id="${m.move_id}">We were told there was no bed</button>` : ""}</li>`)}</ul>` : ""}
-    <section class="offer"><form data-form="beds"><label>Where they are now<select name="near">${options(data.areas.map(a => [a.drop_id, a.name]), ui.party?.near)}</select></label>${partyFields(ui.party)}
+    <section class="offer"><form data-form="beds"><label>Where they are now<select name="near">${options(state.areas.map(a => [a.drop_id, a.name]), ui.party?.near)}</select></label>${partyFields(ui.party)}
       ${tick("near_hospital", "Must stay near here, for a hospital", ui.party?.near_hospital)}${tick("agreed", "I asked, and they would like a bed", ui.party?.agreed, "required")}<button class="main">Find a bed</button></form></section>
     ${bedList()}${ui.beds?.beds.length ? h`<section class="offer"><h3>They said no to a shelter?</h3><p class="small">That is their choice. The reason helps shelters improve.</p><form data-form="said-no"><label>Shelter<select name="shelter">${options(ui.beds.beds.map(b => [b.drop_id, b.name]))}</select></label><label>Why<select name="why">${options(Object.entries(SAID_NO))}</select></label><button class="quiet">Save the reason</button></form></section>` : ""}`;
+}
+
+function pickups() {
+  const { open, mine } = state.data.pickups, what = p => h`<p class="small"><b>${items(p.items)}</b>${p.used ? ". Used, so they will be washed" : ""}</p>`;
+  return h`<h1>Collect donations</h1><p>People and shelters book a time. You bring what they give to the hub.</p>
+    ${mine.length ? h`<section><h2>Yours</h2><ul class="stack">${mine.map(p => h`<li class="offer first"><h3>${when(p)}</h3><p class="place">${p.place}</p><p>Ask for ${p.name}${p.phone && h`, <a href="tel:${p.phone.replace(/[^\d+]/g, "")}">${p.phone}</a>`}. Tell them the reference <b>${p.ref}</b>.</p>${what(p)}
+      <p>Then take everything to ${p.hub} hub. They count it in, and you are done.</p><p class="small">Only you and the hub can see this address. Please do not share it.</p><button class="quiet" data-do="pickup-back" data-id="${p.pickup_id}">I cannot do this one</button></li>`)}</ul></section>` : ""}
+    <section><h2>Waiting for someone</h2>${open.length ? h`<ul class="stack">${open.map(p => h`<li class="offer"><div class="top"><div><h3>${when(p)}</h3><p>${p.kind === "shelter" ? "A shelter" : "A donor"} near ${p.hub} hub</p></div><div class="big num">${giftLine(p).split(" ")[0]}<small>items</small></div></div>${what(p)}<button data-do="pickup-take" data-id="${p.pickup_id}">I will collect this</button></li>`)}</ul>` : h`<p>Nothing is waiting right now.</p>`}</section>`;
 }
 
 function checks() {

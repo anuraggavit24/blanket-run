@@ -18,14 +18,17 @@ from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
 import allocator
+import forecast
 from allocator import ITEMS, people_in
 
 KEY = {"HUBS": "hub_id", "DROPS": "drop_id", "PRIVATE": "drop_id", "RUNS": "run_id", "LEDGER": "entry_id",
-       "PEOPLE": "person_id", "MOVES": "move_id", "CHECKS": "check_id", "ACCESS": "entry_id", "META": "meta_id", "DONE": "done_id"}
+       "PEOPLE": "person_id", "MOVES": "move_id", "CHECKS": "check_id", "ACCESS": "entry_id", "META": "meta_id", "DONE": "done_id", "PICKUPS": "pickup_id"}
 T = {n: os.environ.get(f"{n}_TABLE", f"blanket-run-{n.lower()}") for n in KEY}
 CLAIM_MINUTES = int(os.environ.get("CLAIM_MINUTES", "20"))
 OVERDUE_MINUTES = 90                                   # then the place is open to other volunteers again
 VEHICLES = {"bike": 10, "car": 40, "tempo": 300}
+DAY = 86400
+PLAN_SECONDS = float(os.environ.get("PLAN_SECONDS", "3"))   # screens may show offers this old. Claims never do
 RECHECK_HOURS = {"shelter": 24, "home": 24, "street": 12, "transit": 4}
 
 _ser, _de = TypeSerializer(), TypeDeserializer()
@@ -97,6 +100,17 @@ def people_at(shelter_id):
                        ExpressionAttributeValues={":s": {"S": shelter_id}}))
 
 
+def drops_of(hub_id):
+    """The places one hub looks after, through an index. It can lag by a moment, so a row about to change is read again."""
+    return list(_pages(db().query, TableName=T["DROPS"], IndexName="by-hub", KeyConditionExpression="hub_id = :s",
+                       ExpressionAttributeValues={":s": {"S": hub_id}}))
+
+
+def note(row):
+    """Keep one small row in Meta. The last one written wins."""
+    db().put_item(TableName=T["META"], Item=_pack(row))
+
+
 FAILED = []                                            # what the once-a-minute timer could not do
 
 
@@ -159,7 +173,7 @@ def entry(kind, actor, hub_id, items, change=0, run_id="", drop_id="", note=""):
 
 # The request being handled: {"id": who, what and key; "body": a fingerprint of it}, or None.
 REQUEST = contextvars.ContextVar("request", default=None)
-DONE_DAYS = 1
+DONE_DAYS = 7                                          # a phone can be without signal for days before it sends
 
 
 def already_done(request):
@@ -193,6 +207,7 @@ def atomic(build, tries=8):
                                                "delete_after": now() + DONE_DAYS * 86400})]
         try:
             db().transact_write_items(TransactItems=writes)
+            _recent.clear()
             REQUEST.set(None)                          # one note for each request
             return result
         except ClientError as e:
@@ -278,6 +293,31 @@ def offers_now():
     return allocator.build_plan(hubs, drops)[0], hubs, drops
 
 
+_recent = {}
+
+
+def offers_lately():
+    """For screens: worked out at most once every few seconds, however many people are looking."""
+    if not _recent or _recent["at"] < time.monotonic() - PLAN_SECONDS:
+        _recent.update(plan=offers_now(), at=time.monotonic())
+    return _recent["plan"]
+
+
+def hub_plan(hub_id, sure=()):
+    """For claims: one hub's plan from fresh rows. Hubs are planned apart, so the other eleven do not matter.
+
+    sure = the places about to change, read directly rather than through the index.
+    """
+    hub, drops = must("HUBS", hub_id, "hub"), {d["drop_id"]: d for d in drops_of(hub_id)}
+    for i in sure:
+        row = get("DROPS", i) if isinstance(i, str) and i else None
+        drops.pop(i, None)
+        if row and row["hub_id"] == hub_id:
+            drops[i] = row
+    drops = sorted(drops.values(), key=lambda d: d["drop_id"])
+    return allocator.build_plan([hub], drops)[0], hub, drops
+
+
 def known_as(drop):
     """What a volunteer may call a place before holding its items. Some places are never named on a list."""
     if drop.get("shelter_for") == "women":
@@ -323,18 +363,18 @@ def claim(volunteer, name, run_id, drop_id, hub_id, lines, vehicle):
             return [], existing
         if get("RUNS", f"ACTIVE#{volunteer}"):
             raise Problem("Finish your current run before you claim another.", 409)
-        offers, hubs, drops = offers_now()
+        offers, hub, drops = hub_plan(hub_id, [drop_id])
         match = next((o for o in offers if o["drop_id"] == drop_id and o["hub_id"] == hub_id), None)
         offered = {(x["item"], x["want"]): x["qty"] for x in match["lines"]} if match else {}
         # If others have claimed since this screen loaded, give what is still there rather than refusing.
         take = [{**x, "qty": min(x["qty"], offered.get((x["item"], x["want"]), 0))} for x in lines]
         take = [x for x in take if x["qty"]]
         if not take:
+            offers, hubs, drops = offers_now()
             options = [o for o in offers if o["drop_id"] != drop_id]
             options.sort(key=lambda o: (o["hub_id"] != hub_id, -o["score"]))
             raise Problem("Someone else claimed this run first.", 409,
                           next_offer=public_offer(options[0] if options else match, drops, hubs))
-        hub = next(h for h in hubs if h["hub_id"] == hub_id)
         drop = next(d for d in drops if d["drop_id"] == drop_id)
         for x in take:
             hub["stock"][x["item"]] -= x["qty"]
@@ -349,38 +389,40 @@ def claim(volunteer, name, run_id, drop_id, hub_id, lines, vehicle):
 # ---------- one trip, several small places ----------
 # A trip is only a bundle: each stop is a run of its own, so counting, returns and time limits work as they always did.
 
-def _trip(hub_id, drop_ids, vehicle):
-    """The places still free that this vehicle can finish, best order first."""
+def _trip(hub_id, drop_ids, vehicle, ask=False):
+    """The places still free that this vehicle can finish, best order first. ask = may look up new road distances."""
     if vehicle not in VEHICLES:
         raise Problem("Choose how you are travelling.")
     if not isinstance(drop_ids, list) or len(drop_ids) > allocator.MAX_STOPS or len(set(drop_ids)) != len(drop_ids):
         raise Problem(f"Choose up to {allocator.MAX_STOPS} different places.")
-    offers, hubs, drops = offers_now()
+    if hub_id:
+        offers, hub, drops = hub_plan(hub_id, drop_ids)
+        hubs = [hub]
+    else:
+        offers, hubs, drops = offers_now()
     places, room = {d["drop_id"]: d for d in drops}, VEHICLES[vehicle]
     if not drop_ids:                                   # no list: suggest one
-        if hub_id:
-            must("HUBS", hub_id, "hub")
         plans = [(h, allocator.plan_trip(h, [o for o in offers if o["hub_id"] == h["hub_id"]], places, room))
-                 for h in hubs if not hub_id or h["hub_id"] == hub_id]
+                 for h in hubs]
         hub, chosen = max(plans, key=lambda p: (sum(o["total"] for o in p[1]), p[0]["hub_id"]))
     else:
-        hub = next((h for h in hubs if h["hub_id"] == hub_id), None)
-        if not hub:
+        if not hub_id:
             raise Problem("Choose a hub.")
         by_id, chosen = {o["drop_id"]: o for o in offers if o["hub_id"] == hub_id and o["total"] == o["need"]}, []
         for i in drop_ids:
             if i in by_id and by_id[i]["total"] <= room:
                 chosen.append(by_id[i])
                 room -= by_id[i]["total"]
-    order, length = allocator.route(hub, [places[o["drop_id"]] for o in chosen])
+    far, real = roads.between(hub, [places[o["drop_id"]] for o in chosen], ask)
+    order, length = allocator.route(hub, [places[o["drop_id"]] for o in chosen], far)
     by_id = {o["drop_id"]: o for o in chosen}
-    return hub, [(d, by_id[d["drop_id"]]) for d in order], length, drops, hubs
+    return hub, [(d, by_id[d["drop_id"]]) for d in order], length, far, real, drops, hubs
 
 
 def preview_trip(hub_id, drop_ids, vehicle):
-    hub, stops, length, drops, hubs = _trip(hub_id, drop_ids, vehicle)
+    hub, stops, length, far, real, drops, hubs = _trip(hub_id, drop_ids, vehicle, ask=True)
     return {"hub_id": hub["hub_id"], "hub_name": hub["name"], "hub_at": [hub["lat"], hub["lng"]], "vehicle": vehicle, "km": round(length, 1),
-            "apart_km": round(sum(2 * allocator.km(hub, d) for d, _ in stops), 1), "gone": max(0, len(drop_ids) - len(stops)),
+            "apart_km": round(sum(far(hub, d) + far(d, hub) for d, _ in stops), 1), "by_road": real, "gone": max(0, len(drop_ids) - len(stops)),
             "stops": [{**public_offer(o, drops, hubs), "at": None if known_as(d) != d["name"] else [d["lat"], d["lng"]]} for d, o in stops]}
 
 
@@ -393,12 +435,12 @@ def claim_trip(volunteer, name, hub_id, drop_ids, vehicle):
     def build():
         if get("RUNS", f"ACTIVE#{volunteer}"):
             raise Problem("Finish your current run before you claim another.", 409)
-        hub, stops, length, _, _ = _trip(hub_id, drop_ids, vehicle)
+        hub, stops, length, _, real, _, _ = _trip(hub_id, drop_ids, vehicle)
         if not stops:
             raise Problem("Someone else claimed these places first. Plan a new trip.", 409)
         writes, ids = [], []
         # 30 more minutes for each extra stop before a place is offered to others again.
-        extra = {"trip_id": trip_id, "stops": len(stops), "trip_km": round(length, 1), "allow": OVERDUE_MINUTES + 30 * (len(stops) - 1)}
+        extra = {"trip_id": trip_id, "stops": len(stops), "trip_km": round(length, 1), "by_road": real, "allow": OVERDUE_MINUTES + 30 * (len(stops) - 1)}
         for n, (drop, o) in enumerate(stops, 1):
             for x in o["lines"]:
                 hub["stock"][x["item"]] -= x["qty"]
@@ -761,6 +803,31 @@ def confirm_receipt(drop_id, actor, run_id, received):
 
 # ---------- admin ----------
 
+def history():
+    return (get("META", "demand") or {}).get("hubs", {})
+
+
+def expected():
+    """Blankets each hub is likely to hand over in the next few nights."""
+    return {h: sum(f) for h, past in history().items() if (f := forecast.predict(past))}
+
+
+def record_demand():
+    """Once a day, just after midnight in India: how many blankets each hub handed over yesterday."""
+    yesterday, old = (now() + 19800) // DAY - 1, get("META", "demand") or {"last": 0, "hubs": {}}
+    if old["last"] >= yesterday:
+        return False
+    first, out = max(old["last"] + 1, yesterday - forecast.KEEP + 1) if old["last"] else yesterday, {}
+    for e in scan("LEDGER"):
+        day = (e["at"] + 19800) // DAY
+        if e["kind"] == "PICKED_UP" and first <= day <= yesterday:
+            add(out.setdefault(e["hub_id"], {}), day, e["items"].get("blanket", 0))
+    hubs = {h["hub_id"]: (old["hubs"].get(h["hub_id"], []) + [out.get(h["hub_id"], {}).get(d, 0) for d in range(first, yesterday + 1)])[-forecast.KEEP:]
+            for h in scan("HUBS")}
+    note({"meta_id": "demand", "last": yesterday, "hubs": hubs})
+    return True
+
+
 def transfers(rows):
     return [r for r in rows if r["kind"] == "transfer"]
 
@@ -777,7 +844,7 @@ def on_the_road(rows):
 def approve(actor, suggestion_id):
     def build():
         hubs, drops = scan("HUBS"), scan("DROPS")
-        s = next((x for x in allocator.suggest(hubs, drops, on_the_road(scan("RUNS"))) if x["id"] == suggestion_id), None)
+        s = next((x for x in allocator.suggest(hubs, drops, on_the_road(scan("RUNS")), expected()) if x["id"] == suggestion_id), None)
         if not s:
             raise Problem("Stock has changed since you saw this. Look at the new suggestions.", 409)
         by_id = {h["hub_id"]: h for h in hubs}
@@ -858,3 +925,6 @@ def public_offer(offer, drops, hubs):
     d = next(x for x in drops if x["drop_id"] == offer["drop_id"])
     h = next(x for x in hubs if x["hub_id"] == offer["hub_id"])
     return {**offer, "name": known_as(d), "type": d["type"], "area": d["area"], "hub_name": h["name"]}
+
+
+import roads                                           # noqa: E402  (roads uses this file too)

@@ -17,7 +17,7 @@ from population import DAY, HOUR, People
 
 PEOPLE = int(os.environ.get("DEMO_PEOPLE", "45000"))     # adults with cards and their children, over the past year
 TONIGHT = 6700 / 45000                                   # the share of them in a shelter tonight
-FORMAT = 5                                               # raise this when rows change shape, so old demo data is replaced
+FORMAT = 6                                               # raise this when rows change shape, so old demo data is replaced
 BEDS, SHELTERS = 11000, 197
 #        id               name              lat      lng      how full  east of the Yamuna
 HUBS = [("narela", "Narela", 28.848, 77.100, .84, False), ("azadpur", "Azadpur", 28.715, 77.172, .17, False),
@@ -232,8 +232,19 @@ def rows(size=PEOPLE):
         c["police_told"] = c["outcome"] == "worried"
     checks.append(dict(check_id=RAJU_CHECK, person_id="M9RK6B3T", reason="no_show", status="ASKED", hub_id="kashmere-gate", shelter_id="place-001", shelter_name="Lantern House",
                        opened_at=now - 5 * HOUR, opened_by="system", asked_at=now - HOUR, volunteer="", volunteer_name="", outcome="", told=False, version=1))
-    return {"HUBS": hubs, "DROPS": drops, "PRIVATE": private, "LEDGER": ledger, "PEOPLE": folk.rows, "MOVES": moves, "CHECKS": checks,
-            "META": [summarise(folk.rows, now), {"meta_id": "demo", "format": FORMAT}]}
+    # ---- five weeks of made-up handovers, for the forecast: more on colder nights, and creeping up as winter sets in ----
+    past, cold = random.Random(21), [1 + .22 * math.sin(d / 4.1) + .008 * d for d in range(35)]
+    demand = {h["hub_id"]: [max(0, round((14 + heads / 60) * c * past.uniform(.82, 1.18))) for c in cold] for h, heads in zip(hubs, IN_SHELTERS)}
+    # ---- two bookings, so the pages are not empty ----
+    midnight = (now + 19800) // DAY * DAY - 19800
+    pickups = [dict(pickup_id=f"22222222-0000-4000-8000-00000000000{n}", ref=ref, hub_id="kashmere-gate", kind=kind, how="collect", status="OPEN", items=box, used=used, from_id=who,
+                    start=midnight + DAY + a * HOUR, end=midnight + DAY + b * HOUR, volunteer="", volunteer_name="", at=now, delete_after=now + 9 * DAY, name=name, phone=phone, place=place, version=1)
+               for n, (ref, kind, box, used, who, a, b, name, phone, place) in enumerate([
+                   ("K4TW9P", "donor", {"blanket": 12, "am": 6}, True, "", 9, 12, "Nisha", "00000 00000", "12 Example Lane, near the school (invented address)"),
+                   ("M7XC3R", "donor", {"c37": 8, "c813": 5}, False, "", 16, 20, "Arjun", "00000 00000", "Flat 4, Sample Apartments (invented address)")], 1)]
+    return {"PICKUPS": pickups, "HUBS": hubs, "DROPS": drops, "PRIVATE": private, "LEDGER": ledger, "PEOPLE": folk.rows, "MOVES": moves, "CHECKS": checks,
+            "META": [summarise(folk.rows, now), {"meta_id": "demo", "format": FORMAT},
+                     {"meta_id": "demand", "last": (now + 19800) // DAY - 1, "hubs": demand}]}
 
 
 RAJU_CHECK = "11111111-0000-4000-8000-000000000001"

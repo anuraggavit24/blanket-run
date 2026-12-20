@@ -8,6 +8,7 @@ import os
 import boto3
 
 import people
+import pickups
 import store
 
 
@@ -18,7 +19,7 @@ def send(subject, message):
 
 
 JOBS = [("expire claims", store.expire_old_claims), ("overdue runs", store.let_go_overdue), ("moves", people.follow_up_moves),
-        ("checks", people.chase_checks), ("tell safety", lambda: people.tell_safety(send)), ("summary", people.refresh_summary)]
+        ("checks", people.chase_checks), ("tell safety", lambda: people.tell_safety(send)), ("pickups", pickups.notice_missed), ("demand", store.record_demand), ("summary", people.refresh_summary)]
 
 
 def handler(event=None, context=None):

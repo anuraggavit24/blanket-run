@@ -1,8 +1,9 @@
 // Admin, hub and safety pages.
 import { h, n, ago, minsLeft, sum, state, ITEMS, CONDITIONS, items, options, num, tick, on } from "./core.js";
+import { when } from "./public.js";
 import { hubMap, hubStock, stockBoard, fill } from "./map.js";
 
-const WHAT = { DONATED: "Came in", RESERVED: "Claimed", RELEASED: "Released", PICKED_UP: "Handed over", DELIVERED: "Delivered", NOT_DELIVERED: "Could not deliver", LOST: "Lost or damaged", RETURNED: "Returned",
+const WHAT = { DONATED: "Came in", GIVEN_BACK: "Given back by a shelter", RESERVED: "Claimed", RELEASED: "Released", PICKED_UP: "Handed over", DELIVERED: "Delivered", NOT_DELIVERED: "Could not deliver", LOST: "Lost or damaged", RETURNED: "Returned",
   MISSING: "Missing", RECEIVED: "Shelter counted", ADJUSTED: "Corrected", WASHED: "Washed", WORN_OUT: "Worn out", MOVED_OUT: "Sent to another hub", MOVED_IN: "Arrived from a hub" };
 export const REASON = { no_show: "Did not arrive at the next shelter", medicine: "Takes medicine daily and has not been seen", not_seen: "Not seen for over 3 days",
   missed_visit: "A regular who has not come back", worried: "Staff are worried" };
@@ -33,6 +34,17 @@ function crowd(p) {
     <p class="small soft">Totals only, worked out once an hour. No one can be looked up from here.</p></section>`;
 }
 
+function ahead(d, name) {
+  const soon = d.ahead.map(a => ({ ...a, sum: a.nights.reduce((x, y) => x + y, 0) })).sort((a, b) => a.ready / (a.sum || 1) - b.ready / (b.sum || 1));
+  if (!soon.length) return "";
+  const lasts = a => { let left = a.ready; for (const [i, q] of a.nights.entries()) { left -= q; if (left < 0) return i ? `Runs out on night ${i + 1}` : "Runs out tonight"; } return "Enough for 3 nights"; };
+  const ours = sum(soon, a => a.off_by[0]) / soon.length, plain = sum(soon, a => a.off_by[1]) / soon.length;
+  return h`<section class="block"><h2>The next 3 nights</h2><p>Blankets each hub is likely to hand over, from its last two weeks. ${d.ahead.length && ours ? h`Over the past week this was off by ${ours.toFixed(1)} blankets a night for each hub. Guessing the same as the day before would have been off by ${plain.toFixed(1)}.` : ""}</p>
+    <div class="scroll"><table><tr><th>Hub, soonest to run out first</th><th>Last 14 days</th><th class="n">Likely, night by night</th><th class="n">Ready now</th><th>What that means</th></tr>
+    ${soon.map(a => { const top = Math.max(...a.past, 1), word = lasts(a); return h`<tr><td>${name[a.hub_id]}</td><td><span class="spark" role="img" aria-label="${a.past.join(", ")}">${a.past.map(q => h`<i style="height:${Math.max(6, 100 * q / top).toFixed(0)}%"></i>`)}</span></td><td class="n">${a.nights.join(", ")}</td><td class="n">${a.ready}</td><td>${word === "Enough for 3 nights" ? word : h`<b class="err">${word}</b>`}</td></tr>`; })}</table></div>
+    <p class="small soft">In this demo the past weeks are made up. A hub that ran out hands over less than people needed, so treat these as the least you will need.</p></section>`;
+}
+
 export function admin() {
   const d = state.data, { ui } = state, now = d.now;
   ui.hub ||= emptiest(d.hubs);
@@ -49,6 +61,8 @@ export function admin() {
   <section class="block"><h2>Places around ${hub.name}</h2>${places ? h`<div class="scroll"><table><tr><th>Place, most urgent first</th><th class="n">People</th><th class="n">No blanket</th><th class="n">On the way</th><th class="n">Need clothes</th><th>Conditions</th><th>Counted</th></tr>
     ${places.slice(0, ui.allPlaces ? 999 : 10).map(p => h`<tr><td>${p.name}</td><td class="n">${p.people}</td><td class="n"><b>${p.blankets}</b></td><td class="n">${p.coming}</td><td class="n">${p.clothes}</td><td>${CONDITIONS[p.condition]}${!p.verified && " (not checked)"}</td><td>${ago(now - p.last_checked)}${p.stale && ", recount"}</td></tr>`)}</table></div>
     ${places.length > 10 ? h`<button class="quiet" data-do="all-places" style="margin-top:12px">${ui.allPlaces ? "Show fewer" : `Show all ${places.length}`}</button>` : ""}` : h`<p>Loading</p>`}</section>
+  ${ahead(d, name)}
+  <section class="block"><h2>End of winter</h2><p>${d.season ? "Shelters are being asked what they can give back. Volunteers collect it, and hubs wash it for next year." : "When the cold is over, ask every shelter what nobody needs any more, so it can be washed and kept for next year."}</p><button class="quiet" style="margin-top:12px" data-do="season">${d.season ? "Stop asking" : "Ask shelters to give back spares"}</button></section>
   ${crowd(d.people)}
   <div class="two"><section class="block"><h2>Beds</h2><p><b>${d.beds.free}</b> beds reported free across ${d.beds.shelters} shelters. ${d.beds.unsure ? h`<b>${d.beds.unsure}</b> shelters have not confirmed their count today, so call them first.` : "Every shelter has confirmed today."}</p>
       <p>${n(d.beds.moving, "group")} moving now, ${n(d.beds.arrived, "person", "people")} arrived.</p>${no.length ? h`<h3 style="margin-top:14px">Why people said no to a shelter</h3><ul>${no.map(([k, q]) => h`<li>${NO[k]}: ${q}</li>`)}</ul>` : ""}</section>
@@ -79,7 +93,7 @@ function bags(pickups, now) {                              // a trip: one bag fo
 }
 
 export function hub() {
-  const { hub: x, hubs, pickups, out, returns, arriving, sending, now } = state.data, { ui } = state, tab = ui.tab || "counter";
+  const { hub: x, hubs, pickups, out, returns, arriving, sending, coming_in, now } = state.data, { ui } = state, tab = ui.tab || "counter";
   const top = tabs([["counter", "Counter"], ["map", "Map of hubs"]], tab);
   if (tab === "map") {
     ui.hub ||= x.hub_id;
@@ -93,6 +107,11 @@ export function hub() {
       <form data-form="return" data-run="${r.run_id}" data-lines="${r.lines.length}">${r.lines.map((y, i) => y.back ? h`<div class="row">${num(`c${i}`, `${ITEMS[y.item]}, unused`, y.back, `max="${y.back}"`)}${num(`w${i}`, "Used or dirty", 0, `max="${y.back}"`)}</div>` : h`<input type="hidden" name="c${i}" value="0" data-n><input type="hidden" name="w${i}" value="0" data-n>`)}<button class="main">Confirm return</button></form></li>`)}</ul></section>` : ""}
     ${arriving.length ? h`<section><h2>Arriving from other hubs</h2><ul class="stack">${arriving.map(t => h`<li class="offer"><div><h3>From ${t.from_name}</h3><p>${t.total} items were sent ${ago(now - t.started_at)}. Count them yourself.</p></div>
       <form data-form="transfer" data-run="${t.run_id}"><div class="row">${Object.entries(t.items).map(([i, q]) => num(i, ITEMS[i], "", `max="${q}"`))}</div><button class="main">Confirm count</button></form></li>`)}</ul></section>` : ""}
+    ${coming_in.length ? h`<section><h2>Booked to come in</h2><p class="small">Count what really arrives. Names and numbers are wiped when you do.</p><ul class="stack">${coming_in.map(p => h`<li class="offer ${p.status === "MISSED" && "first"}"><div><h3>${p.name}, ${when(p)}</h3><p>${items(p.items)}. Reference ${p.ref}${p.phone && h`, <a href="tel:${p.phone.replace(/[^\d+]/g, "")}">${p.phone}</a>`}.</p>
+      <p>${{ OPEN: "Waiting for a volunteer to collect it.", TAKEN: `${p.volunteer_name} is collecting it.`, COMING: "They will bring it here themselves.", MISSED: "Nobody came. Call them and agree a new day." }[p.status]}</p></div>
+      ${p.status === "MISSED" ? h`<div class="row"><button class="main" data-do="pickup-again" data-id="${p.pickup_id}">Plan it again, next day</button></div>` : ""}
+      <details><summary>It is here, count it in</summary><form data-form="count-in" data-id="${p.pickup_id}"><div class="row">${Object.entries(ITEMS).map(([i, s]) => num(`i:${i}`, s, p.items[i] || 0, 'max="1000"'))}</div><button class="main">${p.used ? "Count in, send to washing" : "Count in, put on the shelf"}</button></form></details>
+      <button class="link" data-do="pickup-cancel" data-id="${p.pickup_id}">Cancel this booking</button></li>`)}</ul></section>` : ""}
     <section class="offer"><h2>Something came in</h2><form data-form="take-in"><label>Item<select name="item">${options(Object.entries(ITEMS))}</select></label>${num("qty", "How many", "", 'max="2000"')}
       <label>Condition<select name="used"><option value="no">New or freshly washed</option><option value="yes">Used, needs washing</option></select></label><button>Add to the hub</button></form></section>
     <section class="offer"><h2>Washing</h2>${wash.length ? h`<p>Nothing here can be given out until it is clean.</p><form data-form="washed"><label>Item<select name="item">${options(wash.map(([k, i]) => [k, `${ITEMS[k]} (${i.wash} waiting)`]))}</select></label>

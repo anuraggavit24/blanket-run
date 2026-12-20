@@ -12,6 +12,11 @@ Parameters:
     Type: Number
     Default: 20
     Description: How long a volunteer has to collect before a claim is released.
+  Roads:
+    Type: String
+    Default: "on"
+    AllowedValues: ["on", "off"]
+    Description: Real road distances for trips, from Amazon Location Service. At most 100 lookups a day.
   AlertEmail:
     Type: String
     Default: ""
@@ -43,8 +48,12 @@ Resources:
       PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
       DeletionProtectionEnabled: !If [RealUse, true, false]
       BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions: [{AttributeName: drop_id, AttributeType: S}]
+      AttributeDefinitions: [{AttributeName: drop_id, AttributeType: S}, {AttributeName: hub_id, AttributeType: S}]
       KeySchema: [{AttributeName: drop_id, KeyType: HASH}]
+      GlobalSecondaryIndexes:                   # so a claim reads one hub's places, not the whole city's
+        - IndexName: by-hub
+          KeySchema: [{AttributeName: hub_id, KeyType: HASH}]
+          Projection: {ProjectionType: ALL}
   PrivateTable:             # exact places, kept apart from everything else
     Type: AWS::DynamoDB::Table
     Properties:
@@ -106,7 +115,7 @@ Resources:
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: entry_id, AttributeType: S}]
       KeySchema: [{AttributeName: entry_id, KeyType: HASH}]
-  DoneTable:              # requests already handled, kept for a day, so a repeated tap is never counted twice
+  DoneTable:              # requests already handled, kept for a week, so a repeated tap is never counted twice
     Type: AWS::DynamoDB::Table
     Properties:
       PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
@@ -114,6 +123,15 @@ Resources:
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: done_id, AttributeType: S}]
       KeySchema: [{AttributeName: done_id, KeyType: HASH}]
+      TimeToLiveSpecification: {AttributeName: delete_after, Enabled: true}
+  PickupsTable:           # donations and things given back. Names and addresses go when the hub has counted them in
+    Type: AWS::DynamoDB::Table
+    Properties:
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: !If [RealUse, true, false]}
+      DeletionProtectionEnabled: !If [RealUse, true, false]
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: pickup_id, AttributeType: S}]
+      KeySchema: [{AttributeName: pickup_id, KeyType: HASH}]
       TimeToLiveSpecification: {AttributeName: delete_after, Enabled: true}
   MetaTable:              # the hourly summary. Totals only
     Type: AWS::DynamoDB::Table
@@ -186,9 +204,12 @@ Resources:
           ACCESS_TABLE: !Ref AccessTable
           META_TABLE: !Ref MetaTable
           DONE_TABLE: !Ref DoneTable
+          PICKUPS_TABLE: !Ref PickupsTable
+          MESSAGES_TOPIC: !Ref MessagesTopic
           USER_POOL_ID: !Ref UserPool
           CLIENT_ID: !Ref UserPoolClient
           DEMO_MODE: !Ref DemoMode
+          ROADS: !Ref Roads
           DEMO_PASSWORD_PARAM: !Sub /${AWS::StackName}/demo-password
           CLAIM_MINUTES: !Ref ClaimMinutes
       Policies:
@@ -197,7 +218,7 @@ Resources:
             - Effect: Allow
               Action: [dynamodb:GetItem, dynamodb:Scan, dynamodb:PutItem]
               Resource: [!GetAtt HubsTable.Arn, !GetAtt DropsTable.Arn, !GetAtt PrivateTable.Arn, !GetAtt RunsTable.Arn,
-                         !GetAtt PeopleTable.Arn, !GetAtt MovesTable.Arn, !GetAtt ChecksTable.Arn]
+                         !GetAtt PeopleTable.Arn, !GetAtt MovesTable.Arn, !GetAtt ChecksTable.Arn, !GetAtt PickupsTable.Arn]
             - Effect: Allow                     # to free a volunteer for another run, and to remove a card when asked
               Action: dynamodb:DeleteItem
               Resource: [!GetAtt RunsTable.Arn, !GetAtt PeopleTable.Arn]
@@ -206,16 +227,25 @@ Resources:
               Resource: [!GetAtt LedgerTable.Arn, !GetAtt AccessTable.Arn]
             - Effect: Allow
               Action: dynamodb:Query
-              Resource: !Sub ${PeopleTable.Arn}/index/by-shelter
+              Resource: [!Sub "${PeopleTable.Arn}/index/by-shelter", !Sub "${DropsTable.Arn}/index/by-hub"]
             - Effect: Allow
-              Action: dynamodb:GetItem
+              Action: [dynamodb:GetItem, dynamodb:PutItem]
               Resource: !GetAtt MetaTable.Arn
             - Effect: Allow
               Action: [dynamodb:GetItem, dynamodb:PutItem]
               Resource: !GetAtt DoneTable.Arn
             - Effect: Allow
-              Action: cognito-idp:AdminInitiateAuth
+              Action: [cognito-idp:AdminInitiateAuth, cognito-idp:AdminRespondToAuthChallenge]
               Resource: !GetAtt UserPool.Arn
+            - Effect: Allow
+              Action: geo-routes:CalculateRouteMatrix
+              Resource: !Sub arn:${AWS::Partition}:geo-routes:${AWS::Region}::provider/default
+            - Effect: Allow
+              Action: [sns:Publish, sns:Subscribe]
+              Resource: !Ref MessagesTopic
+            - Effect: Allow                     # AWS does not let this one be tied to a topic
+              Action: sns:Unsubscribe
+              Resource: "*"
             - Effect: Allow
               Action: ssm:GetParameter
               Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/demo-password
@@ -226,6 +256,15 @@ Resources:
         DemoLogin:
           Type: HttpApi
           Properties: {ApiId: !Ref Api, Method: POST, Path: /demo-login, Auth: {Authorizer: NONE}}
+        Login:
+          Type: HttpApi
+          Properties: {ApiId: !Ref Api, Method: POST, Path: /login, Auth: {Authorizer: NONE}}
+        NewPassword:
+          Type: HttpApi
+          Properties: {ApiId: !Ref Api, Method: POST, Path: /new-password, Auth: {Authorizer: NONE}}
+        Donate:
+          Type: HttpApi
+          Properties: {ApiId: !Ref Api, Method: POST, Path: /donate, Auth: {Authorizer: NONE}}
         Read:
           Type: HttpApi
           Properties: {ApiId: !Ref Api, Method: GET, Path: "/{proxy+}"}
@@ -259,6 +298,8 @@ Resources:
           ACCESS_TABLE: !Ref AccessTable
           META_TABLE: !Ref MetaTable
           DONE_TABLE: !Ref DoneTable
+          PICKUPS_TABLE: !Ref PickupsTable
+          MESSAGES_TOPIC: !Ref MessagesTopic
           CLAIM_MINUTES: !Ref ClaimMinutes
           ALERT_TOPIC: !If [HasEmail, !Ref AlertTopic, ""]
       Policies:
@@ -267,13 +308,16 @@ Resources:
             - Effect: Allow
               Action: [dynamodb:GetItem, dynamodb:Scan, dynamodb:PutItem]
               Resource: [!GetAtt HubsTable.Arn, !GetAtt DropsTable.Arn, !GetAtt RunsTable.Arn, !GetAtt PeopleTable.Arn,
-                         !GetAtt MovesTable.Arn, !GetAtt ChecksTable.Arn, !GetAtt MetaTable.Arn]
+                         !GetAtt MovesTable.Arn, !GetAtt ChecksTable.Arn, !GetAtt MetaTable.Arn, !GetAtt PickupsTable.Arn]
             - Effect: Allow                     # to free a volunteer whose claim ran out
               Action: dynamodb:DeleteItem
               Resource: !GetAtt RunsTable.Arn
             - Effect: Allow
-              Action: dynamodb:PutItem
+              Action: [dynamodb:PutItem, dynamodb:Scan]
               Resource: !GetAtt LedgerTable.Arn
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref MessagesTopic
             - !If
               - HasEmail
               - Effect: Allow
@@ -288,6 +332,8 @@ Resources:
             RetryPolicy: {MaximumRetryAttempts: 0}
 
   # ---------- telling someone ----------
+  MessagesTopic:          # each subscription has a filter, so people get only their own messages
+    Type: AWS::SNS::Topic
   AlertTopic:
     Type: AWS::SNS::Topic
     Condition: HasEmail
@@ -350,3 +396,5 @@ Outputs:
   AccessTable: {Value: !Ref AccessTable}
   MetaTable: {Value: !Ref MetaTable}
   DoneTable: {Value: !Ref DoneTable}
+  PickupsTable: {Value: !Ref PickupsTable}
+  MessagesTopic: {Value: !Ref MessagesTopic}

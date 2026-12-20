@@ -147,7 +147,8 @@ def test_names_never_reach_admins_hubs_volunteers_or_the_public(net):
             assert name not in json.dumps(body) or (name == "Salma" and me is MARIGOLD), (path, name)
 
 
-def test_every_role_is_kept_to_its_own_routes(net):
+def test_every_role_is_kept_to_its_own_routes(net, monkeypatch):
+    monkeypatch.setenv("DEMO_MODE", "off")                       # alerts refuse everyone in the demo
     roles = {r: dict(user="u", name="u", role=r, scope={"hub": HUB, "safety": HUB, "shelter": A}.get(r, "-"))
              for r in ("admin", "volunteer", "hub", "safety", "shelter")}
     for method, pattern, allowed, _ in app.ROUTES:

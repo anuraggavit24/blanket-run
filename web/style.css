@@ -136,6 +136,11 @@ td.n,th.n{text-align:right} details summary{cursor:pointer;font-weight:500;paddi
 .route{display:block;width:100%;max-height:240px;margin:6px 0} .route path{fill:none;stroke:var(--ink);stroke-width:2;stroke-dasharray:6 5} .route circle{fill:var(--madder)} .route circle.done{fill:var(--neem)}
 .route text{fill:#fff;font:600 15px var(--head);text-anchor:middle} .route rect{fill:var(--turmeric);stroke:var(--ink);stroke-width:2}
 
+header .note.lost{background:var(--madder);color:#fff}
+form:has([name=how] option[value=bring]:checked) .collect{display:none} .collect{display:grid;gap:14px}
+.after{margin-top:26px}
+.spark{display:flex;align-items:flex-end;gap:2px;height:30px;width:110px} .spark i{flex:1;background:var(--ink)}
+
 @media (max-width:1080px){.desk{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:700px){.maps{grid-template-columns:minmax(0,1fr)} .delhi .hub text{font-size:30px!important} .delhi .hub .pct{font-size:27px!important;transform:translateY(5px)}}
 @media (max-width:860px){

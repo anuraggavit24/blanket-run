@@ -31,11 +31,12 @@ export const state = { me: null, data: null, ui: {} };
 const API = window.BLANKET_API || "";
 export async function api(method, path, body) {
   let r;
-  const { me } = state;
+  const { me } = state, stop = new AbortController(), timer = setTimeout(() => stop.abort(), 20000);   // weak signal can hang for minutes
   try {
-    r = await fetch(API + path, { method, headers: { ...(body && { "content-type": "application/json" }), ...(me && { authorization: `Bearer ${me.token}` }) },
+    r = await fetch(API + path, { method, signal: stop.signal, headers: { ...(body && { "content-type": "application/json" }), ...(me && { authorization: `Bearer ${me.token}` }) },
       body: body && JSON.stringify(body) });
   } catch { throw Object.assign(new Error("No connection. Check your network and try again."), { status: 0 }); }
+  finally { clearTimeout(timer); }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(data.error || (r.status === 429 ? "Too many requests. Wait a moment." : "That did not work. Try again.")), { status: r.status, data });
   return data;

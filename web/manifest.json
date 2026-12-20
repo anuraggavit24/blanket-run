@@ -1,0 +1,14 @@
+{
+  "name": "Blanket Run",
+  "short_name": "Blanket Run",
+  "description": "Blankets, warm clothes and safe beds for people without a home in Delhi.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#cfcfc6",
+  "theme_color": "#23261f",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

@@ -151,21 +151,23 @@ def km(a, b):
     return 12742 * math.asin(math.sqrt(h))
 
 
-def route(hub, stops):
+def route(hub, stops, far=None):
     """The shortest round trip from the hub through every stop, and its length in km.
 
     This is the travelling salesman problem. With at most 5 stops there are 120 orders,
-    so every one is tried and the answer is exact. Straight lines, not roads.
+    so every one is tried and the answer is exact. far(a, b) gives the km between two
+    points, and may differ by direction, as roads do. Straight lines if it is left out.
     """
     stops = sorted(stops, key=lambda s: s["drop_id"])              # so equal routes always come out the same way
     if not stops:
         return [], 0.0
-    legs = {(a["drop_id"], b["drop_id"]): km(a, b) for a in stops for b in stops}
-    ends = {s["drop_id"]: km(hub, s) for s in stops}
+    far = far or km
+    legs = {(a["drop_id"], b["drop_id"]): far(a, b) for a in stops for b in stops if a is not b}
+    out, back = {s["drop_id"]: far(hub, s) for s in stops}, {s["drop_id"]: far(s, hub) for s in stops}
 
     def length(order):
         ids = [s["drop_id"] for s in order]
-        return ends[ids[0]] + ends[ids[-1]] + sum(legs[pair] for pair in zip(ids, ids[1:]))
+        return out[ids[0]] + back[ids[-1]] + sum(legs[pair] for pair in zip(ids, ids[1:]))
     best = min(itertools.permutations(stops), key=length)
     return list(best), length(best)
 
@@ -191,10 +193,12 @@ def plan_trip(hub, offers, places, limit):
     return chosen
 
 
-def suggest(hubs, drops, arriving=None):
+def suggest(hubs, drops, arriving=None, ahead=None):
     """Hub-to-hub moves for the admin to approve. Nothing here happens by itself.
 
     arriving = {(hub_id, item): qty} already on the road between hubs.
+    ahead = {hub_id: blankets} likely to be handed over in the next few nights. Once tonight is covered, hubs that
+    would run out are topped up from hubs that would not.
     """
     _, left, unmet = build_plan(hubs, drops)
     arriving, by_id, short = arriving or {}, {h["hub_id"]: h for h in hubs}, {}
@@ -208,25 +212,36 @@ def suggest(hubs, drops, arriving=None):
         fair = distribute(sum(s[i] for s in spare.values()), [(hid, s[i], 1) for hid, s in short.items()])
         for hid in short:
             short[hid][i] = fair.get(hid, 0)
-    out = []
-    for to in sorted(hubs, key=lambda h: (-sum(short[h["hub_id"]].values()), h["hub_id"])):
-        tid = to["hub_id"]
-        for giver in sorted((h for h in hubs if h["hub_id"] != tid), key=lambda h: (km(h, to), h["hub_id"])):
-            gid, load, room = giver["hub_id"], {}, TEMPO
-            for i in ITEMS:
-                qty = min(spare[gid][i], short[tid][i], room)
-                if qty:
-                    load[i] = qty
-                    room -= qty
-            total = sum(load.values())
-            if total < MIN_TRIP:
-                continue
-            for i, q in load.items():
-                spare[gid][i] -= q
-                short[tid][i] -= q
-            out.append({"id": f"{gid}|{tid}|" + ",".join(f"{i}:{q}" for i, q in load.items()),
-                        "from_hub": gid, "to_hub": tid, "items": load, "total": total,
-                        "title": f"Send {total} items from {by_id[gid]['name']} to {by_id[tid]['name']}",
-                        "reason": f"{by_id[gid]['name']} can cover its own area without these. {by_id[tid]['name']} "
-                                  f"cannot. {km(giver, to):.0f} km in a straight line."})
-    return sorted(out, key=lambda s: (-s["total"], s["id"]))
+    out, gets = [], {}
+
+    def match(items, name, title, why):
+        for to in sorted(hubs, key=lambda h: (-sum(short[h["hub_id"]].values()), h["hub_id"])):
+            tid = to["hub_id"]
+            for giver in sorted((h for h in hubs if h["hub_id"] != tid), key=lambda h: (km(h, to), h["hub_id"])):
+                gid, load, room = giver["hub_id"], {}, TEMPO
+                for i in items:
+                    qty = min(spare[gid][i], short[tid][i], room)
+                    if qty > 0:
+                        load[i] = qty
+                        room -= qty
+                total = sum(load.values())
+                if total < MIN_TRIP:
+                    continue
+                for i, q in load.items():
+                    spare[gid][i] -= q
+                    short[tid][i] -= q
+                gets[tid] = gets.get(tid, 0) + load.get("blanket", 0)
+                give, take = by_id[gid]["name"], by_id[tid]["name"]
+                out.append({"id": f"{name}{gid}|{tid}|" + ",".join(f"{i}:{q}" for i, q in load.items()),
+                            "from_hub": gid, "to_hub": tid, "items": load, "total": total, "ahead": bool(name),
+                            "title": title.format(n=total, give=give, take=take),
+                            "reason": why.format(give=give, take=take) + f" {km(giver, to):.0f} km in a straight line."})
+    match(ITEMS, "", "Send {n} items from {give} to {take}", "{give} can cover its own area without these. {take} cannot.")
+    if ahead:
+        for h in hubs:
+            hid = h["hub_id"]
+            rest = left[hid]["blanket"] + arriving.get((hid, "blanket"), 0) + gets.get(hid, 0)
+            short[hid] = {**dict.fromkeys(ITEMS, 0), "blanket": max(0, ahead.get(hid, 0) - rest)}
+            spare[hid]["blanket"] = max(0, spare[hid]["blanket"] - ahead.get(hid, 0))
+        match(["blanket"], "ahead|", "Send {n} blankets from {give} to {take} early", "{take} is likely to run out in the next 3 nights. {give} is not.")
+    return sorted(out, key=lambda s: (s["ahead"], -s["total"], s["id"]))
